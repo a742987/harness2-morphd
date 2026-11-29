@@ -15,7 +15,6 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -69,8 +68,15 @@ export function makeRunRoot() {
     );
   }
   // Deterministic run root: several pages render the fixture paths, so a random
-  // mkdtemp suffix would make every screenshot hash differ run to run.
-  const root = join(tmpdir(), "morphd-visual-run");
+  // mkdtemp suffix would make every screenshot hash differ run to run. The root
+  // must also be machine-neutral: the hosts page screenshots the wrapper/project
+  // paths verbatim, and %TEMP% embeds the local account name (via its 8.3 short
+  // form, e.g. C:\Users\ADMINI~1) straight into committed evidence. C:\Users\Public
+  // exists on every Windows install and carries no personal identity; CI can point
+  // MORPHD_VISUAL_ROOT anywhere neutral and writable.
+  const root =
+    process.env.MORPHD_VISUAL_ROOT?.trim() ||
+    join(process.env.SystemDrive || "C:", "Users", "Public", "morphd-visual-run");
   rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
   mkdirSync(root, { recursive: true });
   const home = join(root, "home");

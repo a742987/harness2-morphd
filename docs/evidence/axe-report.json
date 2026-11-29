@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-11-28T01:59:13.317Z",
+  "generated_at": "2026-11-29T13:21:31.928Z",
   "command": "npm --prefix consumer/web run test:visual:matrix",
   "passed": true,
   "fatal": "",
@@ -10,7 +10,7 @@
     "edge": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
   },
   "server": {
-    "url": "http://127.0.0.1:1745/",
+    "url": "http://127.0.0.1:3561/",
     "app_version": "0.6.0"
   },
   "axe": {
@@ -28,11 +28,11 @@
     "path": "docs/evidence/visual-baseline.json",
     "status": "drift",
     "drift": [
+      "learning-light",
       "home-dark",
+      "learning-dark",
       "home-125",
       "history-125",
-      "history-150",
-      "home-150-dark",
       "budget-125",
       "privacy-125",
       "advanced-125",
@@ -92,11 +92,11 @@
       "file": "docs/evidence/ui/hosts-light.png",
       "state": "hosts · light · 100%",
       "scan": "hosts-light",
-      "sha256": "49d7e9fbca596b68f169101329eee94be5c26b7d67102ace6dca51d3c1f2f436",
+      "sha256": "f03cfd3cd5384044eb996af1e4d3a92ab8d97cbdf7002160b51736df270b8cef",
       "overflowX": false,
       "scrollWidth": 1440,
       "clientWidth": 1440,
-      "scrollHeight": 1550
+      "scrollHeight": 1531
     },
     {
       "name": "models-light",
@@ -114,7 +114,7 @@
       "file": "docs/evidence/ui/learning-light.png",
       "state": "learning · light · 100%",
       "scan": "learning-light",
-      "sha256": "65683ebe4630073f30110b7a4d37e48e2680030a3593ab0240e8fbb4021609b5",
+      "sha256": "244ba32663b3a1461102f277fbcb24e24d82184a3baaa961b44c78eda49ec2e3",
       "overflowX": false,
       "scrollWidth": 1440,
       "clientWidth": 1440,
@@ -158,7 +158,7 @@
       "file": "docs/evidence/ui/diagnostics-light.png",
       "state": "diagnostics · light · 100%",
       "scan": "diagnostics-light",
-      "sha256": "a17bc94fd55d5119e0d0efa0445471017f644737e54e41157a71fc93a631aa01",
+      "sha256": "63648eafc1cc5bf04a1cc6b70b054d437016519bc78e57c01681b4e13f510803",
       "overflowX": false,
       "scrollWidth": 1440,
       "clientWidth": 1440,
@@ -202,11 +202,11 @@
       "file": "docs/evidence/ui/hosts-dark.png",
       "state": "hosts · dark · 100%",
       "scan": "hosts-dark",
-      "sha256": "cd9d30681a32f3e58749b84440f493a7f7cc025f0cb4c31673ac65b658369a31",
+      "sha256": "4ac6df00a97575a0acdbfa086338b685539b1eb64438277e9417ac20519e20f0",
       "overflowX": false,
       "scrollWidth": 1440,
       "clientWidth": 1440,
-      "scrollHeight": 1550
+      "scrollHeight": 1531
     },
     {
       "name": "models-dark",
@@ -224,7 +224,7 @@
       "file": "docs/evidence/ui/learning-dark.png",
       "state": "learning · dark · 100%",
       "scan": "learning-dark",
-      "sha256": "2c1e78361ad8286556df61ada144abe9ed1ef19c874d376bbc199519c2a062f2",
+      "sha256": "99ab44de6b79fb3e084f80ae822fbce5f0bdc0683663018bda7591907cba5bd9",
       "overflowX": false,
       "scrollWidth": 1440,
       "clientWidth": 1440,
@@ -268,7 +268,7 @@
       "file": "docs/evidence/ui/diagnostics-dark.png",
       "state": "diagnostics · dark · 100%",
       "scan": "diagnostics-dark",
-      "sha256": "fac5aa9694eea8d100051c23f31ee3e0be7f8e683abbd61bcfb5f86546359116",
+      "sha256": "c544b79ede93505aee70db465b73bf72a829ef099e62f79f13ee331ea10a919e",
       "overflowX": false,
       "scrollWidth": 1440,
       "clientWidth": 1440,
@@ -301,7 +301,7 @@
       "file": "docs/evidence/ui/home-125.png",
       "state": "home · light · 125% DPI",
       "scan": "home-125",
-      "sha256": "1050d576475587ef9cc7f461720060f72fc307ec056bd0c1dca7dcbb7a26e2a2",
+      "sha256": "478ceccc84fa39aff3df9cb3cfa55bf88ebfe1672ff3db715a97e1a10faea2d5",
       "overflowX": false,
       "scrollWidth": 1152,
       "clientWidth": 1152,
@@ -323,22 +323,22 @@
       "file": "docs/evidence/ui/hosts-125.png",
       "state": "hosts · light · 125% DPI",
       "scan": "hosts-125",
-      "sha256": "75739aed6a5dfae898babcf0b76d4249ca715403b188b656571273cfe56e5175",
+      "sha256": "d3a52945efe05defdcc383ab72034c41c3fb2d9fcc8fb5ea6309bbe7f68ab0b7",
       "overflowX": false,
       "scrollWidth": 1152,
       "clientWidth": 1152,
-      "scrollHeight": 1694
+      "scrollHeight": 1644
     },
     {
       "name": "hosts-150",
       "file": "docs/evidence/ui/hosts-150.png",
       "state": "hosts · light · 150% DPI",
       "scan": "hosts-150",
-      "sha256": "53aab53990b7831a1c71d04d01e0af27accba043ca1475a5152f6a81d301bdb6",
+      "sha256": "3ba4cbccf8288eb80686584d9fd4eaedb24bffd2882fc43b7f688a92fc3572f0",
       "overflowX": false,
       "scrollWidth": 960,
       "clientWidth": 960,
-      "scrollHeight": 1856
+      "scrollHeight": 1821
     },
     {
       "name": "history-125",
@@ -356,7 +356,7 @@
       "file": "docs/evidence/ui/history-150.png",
       "state": "history · light · 150% DPI",
       "scan": "history-150",
-      "sha256": "87459aa421c3e57996377462a8bbf574e7c3395060eae6ba0ba7836e40f6bb57",
+      "sha256": "ad4cd2f203a6cad36f2a937dbb3f9a168b677337033a53c0ae514a0aaa4493c5",
       "overflowX": false,
       "scrollWidth": 960,
       "clientWidth": 960,
@@ -400,7 +400,7 @@
       "file": "docs/evidence/ui/home-150-dark.png",
       "state": "home · dark · 150% DPI",
       "scan": "home-150-dark",
-      "sha256": "513e70cf131f6facbbdf7263c263ecaf978b2d6c217867400e58e2cfb8af05c2",
+      "sha256": "09cd0aebae2895210b0af12c34d4cc08ff33771b8b1ab1617671dd6c4142b8f8",
       "overflowX": false,
       "scrollWidth": 960,
       "clientWidth": 960,
@@ -455,7 +455,7 @@
       "file": "docs/evidence/ui/diagnostics-125.png",
       "state": "diagnostics · light · 125% DPI",
       "scan": "diagnostics-125",
-      "sha256": "0e0720c5088072a581cc45dc9505da5ccd308a50af1ca6d6bccecf516b2ad6a5",
+      "sha256": "5a578a0890e5851c878769053d3b8eeb8da2d7ab7a01883a99cf7519bb3814f3",
       "overflowX": false,
       "scrollWidth": 1152,
       "clientWidth": 1152,
@@ -488,7 +488,7 @@
       "file": "docs/evidence/ui/learning-125.png",
       "state": "learning · light · 125% DPI",
       "scan": "learning-125",
-      "sha256": "4a3cca06fb972ca5058356d944adfdc8db40c6a45311e6c8f2f5dce3ea1fa1ee",
+      "sha256": "1bd24c8e4265d73abc257256b2801f479ec82ec25a75d3cc22de528655cbc041",
       "overflowX": false,
       "scrollWidth": 1152,
       "clientWidth": 1152,
@@ -581,7 +581,7 @@
       "file": "docs/evidence/ui/keyboard-revert-confirm.png",
       "state": "keyboard · revert confirmation before actual restore",
       "scan": "",
-      "sha256": "2fe7632e6f3b56bb75f7b56ff37cfcf7c0cf15e695937dc62c4ff9b6a69485fc",
+      "sha256": "06e9936b4d5ee9c629aa21525c6f2f670251f719fb73b02c0efeb47c6aa614ca",
       "overflowX": false
     }
   ],
@@ -1099,7 +1099,7 @@
       "id": "revert-flow",
       "label": "Revert confirmation opens by keyboard and restores the snapshot",
       "ok": true,
-      "detail": "card 5, revert 18; state=reverted; file restored=true",
+      "detail": "card 5, revert 22; state=reverted; file restored=true",
       "evidence": "docs/evidence/ui/keyboard-revert-confirm.png"
     }
   ],

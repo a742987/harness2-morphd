@@ -1,6 +1,6 @@
 # Visual and accessibility evidence
 
-Generated: 2026-11-28T01:59:13.318Z
+Generated: 2026-11-29T13:21:31.928Z
 
 Command:
 
@@ -23,9 +23,9 @@ Result: **PASS**
 - Edge: `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`
 - App version: 0.6.0
 - axe-core: 4.14.0
-- Local service: http://127.0.0.1:1745/
+- Local service: http://127.0.0.1:3561/
 - Machine-readable report: `docs/evidence/axe-report.json`
-- Baseline (`docs/evidence/visual-baseline.json`): **11 screenshot(s) drifted from the baseline (advisory — does not fail the run)**: home-dark, home-125, history-125, history-150, home-150-dark, budget-125, privacy-125, advanced-125, learning-125, candidate-modal-keyboard, keyboard-revert-confirm
+- Baseline (`docs/evidence/visual-baseline.json`): **11 screenshot(s) drifted from the baseline (advisory — does not fail the run)**: learning-light, home-dark, learning-dark, home-125, history-125, budget-125, privacy-125, advanced-125, learning-125, candidate-modal-keyboard, keyboard-revert-confirm
 - Baseline exclusions: captures matching hosts-, diagnostics- render the live server clock (service start time, log tail) and are evidence-only, never gated.
 - Horizontal overflow: none (every captured viewport scrolls within its width)
 
@@ -156,7 +156,7 @@ Totals: **0 serious**, **0 critical**, 0 moderate, 0 minor across 47 scans. Seri
 | Pause can be triggered by keyboard | pass | focused 暂停 1 天; /api/status reports learning.paused=true | — |
 | Resume can be triggered by keyboard | pass | focused 恢复学习; /api/status reports learning.paused=false | — |
 | Incognito can be enabled and cancelled by keyboard | pass | focused 下一次会话隐身, then 取消下一次隐身 | — |
-| Revert confirmation opens by keyboard and restores the snapshot | pass | card 5, revert 18; state=reverted; file restored=true | docs/evidence/ui/keyboard-revert-confirm.png |
+| Revert confirmation opens by keyboard and restores the snapshot | pass | card 5, revert 22; state=reverted; file restored=true | docs/evidence/ui/keyboard-revert-confirm.png |
 
 Keyboard checks use Tab/Shift+Tab and Enter/Escape only. Focus rings are measured
 from computed styles (outline + green offset shadow), never from color names.
