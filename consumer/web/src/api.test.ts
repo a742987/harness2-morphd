@@ -17,7 +17,7 @@ afterEach(() => {
 
 describe("folder picker", () => {
   it("prefers the Electron native dialog when the bridge is available", async () => {
-    const pickFolder = vi.fn(async () => ({ path: "C:\\projects\\demo" }));
+    const pickFolder = vi.fn(async () => "C:\\projects\\demo");
     window.morphd = { pickFolder };
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -28,7 +28,7 @@ describe("folder picker", () => {
   });
 
   it("treats a cancelled Electron dialog as an empty path", async () => {
-    window.morphd = { pickFolder: async () => ({ path: "" }) };
+    window.morphd = { pickFolder: async () => null };
 
     await expect(api.pickFolder("config")).resolves.toEqual({ path: "" });
   });

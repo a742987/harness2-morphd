@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import decimal
 import json
 import re
 import shutil
@@ -41,11 +42,49 @@ def _validate_schema(payload: dict) -> None:
         raise ContractError("; ".join(lines))
 
 
+_DRIVE_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:")
+
+
 def _safe_path(value: str, field_name: str) -> str:
     value = str(value).replace("\\", "/")
-    if value.startswith("/") or ".." in value.split("/") or "\x00" in value:
-        raise ContractError(f"{field_name} must be a relative path without '..': {value!r}")
+    if (
+        value.startswith("/")
+        or _DRIVE_ABSOLUTE_RE.match(value)
+        or ".." in value.split("/")
+        or "\x00" in value
+    ):
+        raise ContractError(
+            f"{field_name} must be a workspace-relative path; absolute paths, drive letters, "
+            f"and '..' are forbidden: {value!r}"
+        )
     return value
+
+
+# C.3.1 high-signal filter for json_equals answers: values below these thresholds
+# (booleans, small or round numbers, short strings) are trivially re-producible or common
+# prose and must never become hidden leak terms.
+JSON_STRING_MIN_CHARS = 8
+JSON_NUMBER_MIN_SIG_DIGITS = 6
+
+
+def _significant_digits(value) -> int:
+    """Digits carried by a number rendered in plain notation, leading zeros ignored."""
+    try:
+        dec = decimal.Decimal(str(abs(value)))
+    except (decimal.InvalidOperation, ValueError):
+        return 0
+    return len(re.sub(r"\D", "", format(dec, "f")).lstrip("0"))
+
+
+def _high_signal_json_value(value) -> bool:
+    """True when a json_equals answer is specific enough to count as hidden material."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return len(value.strip()) >= JSON_STRING_MIN_CHARS
+    if isinstance(value, (int, float)):
+        return _significant_digits(value) >= JSON_NUMBER_MIN_SIG_DIGITS
+    return False
 
 
 @dataclass(frozen=True)
@@ -179,11 +218,19 @@ class TaskContract:
         return store.payload_hash(self.to_dict())
 
     def hidden_terms(self) -> list[str]:
-        """High-signal answer material that must not appear in a prompt or trajectory.
+        """High-signal answer material that must not appear in a prompt, the pristine
+        input workspace, or a trajectory (C.3.1).
 
-        A check's expected text is usually a restatement of what the user asked for, so it is
-        not hidden unless the task author marks it `hidden: true`. Hashes, regexes and
-        JSON answers are answers by construction.
+        - text/regex of checks explicitly marked ``hidden: true`` is always included;
+        - ``file_sha256`` digests are always included (64-hex, high-signal by construction);
+        - ``json_equals`` values are included only when high-signal (strings of at least
+          ``JSON_STRING_MIN_CHARS`` characters, numbers with at least
+          ``JSON_NUMBER_MIN_SIG_DIGITS`` significant digits) or when the check is explicitly
+          hidden. Booleans, ``null``, and trivial values — e.g. the contract example's
+          ``{"pointer": "/ok", "value": true}`` — are ordinary prose the agent may legitimately
+          reproduce or write, so they never become leak terms.
+        Expected text of visible checks is usually a restatement of what the user asked for,
+        so it stays out unless marked hidden.
         """
         terms: list[str] = []
         for check in self.checks:
@@ -195,15 +242,15 @@ class TaskContract:
                     if isinstance(val, str) and val.strip():
                         terms.append(val.strip())
             if kind == "file_sha256" and isinstance(check.get("sha256"), str):
-                terms.append(check["sha256"])
-            if kind == "file_regex" and isinstance(check.get("pattern"), str):
-                if check["pattern"].strip():
-                    terms.append(check["pattern"].strip())
+                digest = check["sha256"].strip().lower()
+                if re.fullmatch(r"[0-9a-f]{64}", digest):
+                    terms.append(digest)
             if kind == "json_equals":
                 val = check.get("value")
-                rendered = store.canonical_json(val) if not isinstance(val, str) else val.strip()
-                if rendered:
-                    terms.append(rendered)
+                if hidden or _high_signal_json_value(val):
+                    rendered = val.strip() if isinstance(val, str) else store.canonical_json(val)
+                    if rendered:
+                        terms.append(rendered)
         return sorted(set(terms))
 
     def max_turns(self) -> int:

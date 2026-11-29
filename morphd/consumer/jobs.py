@@ -6,7 +6,8 @@ import hashlib
 import os
 import queue
 import threading
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .. import store as engine_store
@@ -14,9 +15,48 @@ from .analyzer import Analyzer
 from .attention import AttentionManager
 from .budget import ConsumerBudget
 from .errors import ConsumerError
-from .session_import import SessionContext, save_session
-from .settings import ProjectManager, SettingsManager
+from .session_import import SessionContext, _iso, ingest, save_session
+from .settings import ProjectManager, SettingsManager, effective_settings
 from .store import ConsumerStore
+
+# C.4.4 job running rules: the contract's ``triaging`` observation state is folded into
+# ``running`` (triage is a zero-model step executed at the start of ``running``); this is
+# disclosed in docs/prd-mapping.md rather than emitting an extra persisted state.
+ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+    "queued": {"running", "canceled", "paused", "noop", "failed"},
+    "running": {
+        "queued",
+        "paused",
+        "canceled",
+        "noop",
+        "needs_apply",
+        "applied",
+        "trial",
+        "kept",
+        "reverted",
+        "failed",
+    },
+    "paused": {"queued", "running", "canceled", "noop", "failed"},
+    "noop": {"queued"},
+    "failed": {"queued"},
+    "canceled": {"queued"},
+    "needs_apply": {"applied", "trial", "kept", "reverted"},
+    "applied": {"trial", "kept", "reverted"},
+    "trial": {"kept", "reverted"},
+    "kept": {"reverted"},
+    "reverted": set(),
+}
+RETRYABLE_STATES = ("failed", "canceled", "noop")
+# C.4.4: auto-apply queue entries expire after 7 days outside the chosen window.
+DEFERRED_AUTO_APPLY_TTL_DAYS = 7
+# FR-C1 (C1): the elected primary worker rescans shared disk state so jobs enqueued by
+# non-primary host processes (their own loopback servers) run without a restart.
+RESCAN_INTERVAL_S = 2.0
+# FR-C3: honest per-job resource caps. Defaults are generous so normal analyses are
+# unaffected; tests inject tiny values through the documented environment overrides.
+JOB_MEMORY_MB_DEFAULT = 1024.0
+JOB_CPU_S_DEFAULT = 600.0
+RESOURCE_LIMIT_CODE = "RESOURCE_LIMIT_EXCEEDED"
 
 
 def _now() -> str:
@@ -26,6 +66,97 @@ def _now() -> str:
 def _job_id(session: dict) -> str:
     key = f"{session.get('host')}\0{session.get('id')}\0{session.get('ended_at')}"
     return "j_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
+
+
+def _parse_iso(value) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def _limit_number(env_name: str, default: float) -> float:
+    raw = str(os.environ.get(env_name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _working_set_bytes() -> int | None:
+    """Current process memory watermark (FR-C3).
+
+    Mechanism: ``psapi.GetProcessMemoryInfo`` -> ``PROCESS_MEMORY_COUNTERS.WorkingSetSize``.
+    Best-effort by design: when the API is unavailable the memory cap degrades to "not
+    checked" rather than failing every job. The watermark is process-wide (the analysis
+    runs as a thread inside the host-bound engine process), so this is an honest
+    whole-process ceiling, not a hard sandbox.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class ProcessMemoryCounters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        # Exact HANDLE typing matters: the default int restype truncates the current
+        # process pseudo-handle on 64-bit Windows and the call fails with ERROR_INVALID_PARAMETER.
+        kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
+        psapi = ctypes.WinDLL("psapi")  # type: ignore[attr-defined]
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(ProcessMemoryCounters),
+            wintypes.DWORD,
+        ]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        counters = ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        if not psapi.GetProcessMemoryInfo(
+            kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb
+        ):
+            return None
+        return int(counters.WorkingSetSize) if counters.WorkingSetSize else None
+    except Exception:
+        return None
+
+
+def _lower_thread_priority() -> None:
+    """Best-effort below-normal priority so analysis never outranks the host UI (FR-C3)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        thread = ctypes.windll.kernel32.GetCurrentThread()  # type: ignore[attr-defined]
+        # THREAD_PRIORITY_BELOW_NORMAL == 1
+        ctypes.windll.kernel32.SetThreadPriority(thread, 1)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
+def _resource_error(detail: str) -> ConsumerError:
+    return ConsumerError(
+        RESOURCE_LIMIT_CODE,
+        f"分析任务超出资源限制（{detail}），已停止，不会继续消耗预算。",
+        "缩小项目上下文或在诊断页查看原因；确认后可在历史页重试该任务。",
+    )
 
 
 class JobRunner:
@@ -51,6 +182,12 @@ class JobRunner:
         self._yield = threading.Event()
         self._lock = threading.Lock()
         self._pid = os.getpid()
+        # Job ids currently held in the in-memory queue (C1 rescan must not duplicate).
+        self._pending: set[str] = set()
+        self._last_rescan = 0.0
+        # FR-C3 per-job resource accounting (worker thread only).
+        self._cpu_base = 0.0
+        self._resource_hit: str = ""
 
     # --- lifecycle ------------------------------------------------------------
     def start(self) -> None:
@@ -92,7 +229,9 @@ class JobRunner:
         root = self._workers_root()
         pids: list[int] = []
         if not root.is_dir():
-            return pids
+            # Never return an empty set: the calling process is by definition alive,
+            # otherwise min() in _is_primary_worker() could raise on a fresh home.
+            return [self._pid]
         for path in root.glob("*.json"):
             payload = engine_store.read_json(path)
             try:
@@ -112,6 +251,23 @@ class JobRunner:
 
     def _is_primary_worker(self) -> bool:
         return min(self._alive_worker_pids()) == self._pid
+
+    def _push(self, job_id: str) -> None:
+        with self._lock:
+            if job_id in self._pending:
+                return
+            self._pending.add(job_id)
+        self._queue.put(job_id)
+
+    def _pop(self, timeout: float) -> str | None:
+        try:
+            job_id = self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return "empty"
+        if job_id is not None:
+            with self._lock:
+                self._pending.discard(job_id)
+        return job_id
 
     def _start_worker(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -172,6 +328,38 @@ class JobRunner:
             or (current is not None and current in self._cancel)
         )
 
+    def _resource_violation(self) -> str:
+        """FR-C3: check the job's CPU-seconds and the process memory watermark.
+
+        CPU accounting uses ``time.process_time()`` deltas between stages/rounds (the
+        worker is the process's only model-calling thread, so the delta is a honest
+        approximation of the job's CPU cost). Memory uses the process working set.
+        """
+        cpu_limit = _limit_number("MORPHD_JOB_CPU_S", JOB_CPU_S_DEFAULT)
+        elapsed = time.process_time() - self._cpu_base
+        if elapsed > cpu_limit:
+            return f"CPU {elapsed:.0f}s > 上限 {cpu_limit:.0f}s"
+        memory_limit_mb = _limit_number("MORPHD_JOB_MEMORY_MB", JOB_MEMORY_MB_DEFAULT)
+        working_set = _working_set_bytes()
+        if working_set is not None and working_set > memory_limit_mb * 1024 * 1024:
+            return f"内存 {working_set / 1024 / 1024:.0f}MB > 上限 {memory_limit_mb:.0f}MB"
+        return ""
+
+    def _raise_if_resource_hit(self) -> None:
+        if self._resource_hit:
+            detail = self._resource_hit
+            self._resource_hit = ""
+            raise _resource_error(detail)
+
+    def _stage_gate(self) -> bool:
+        """should_stop predicate handed to the analyzer: resource checks run between
+        every stage/round. The predicate must not raise (callers embed it in ``finally``
+        blocks), so violations latch and the worker fails the job on unwind."""
+        violation = self._resource_violation()
+        if violation:
+            self._resource_hit = violation
+        return self._stop_requested()
+
     # --- enqueue --------------------------------------------------------------
     def _recover(self) -> None:
         resumable = []
@@ -185,21 +373,45 @@ class JobRunner:
                 state = "paused"
             if state in ("queued", "paused"):
                 if state == "paused":
+                    # Contract C.4.4: a completed model call is journalled and released
+                    # here, so recovery re-queues the job without a stale reservation and
+                    # the round-journal inside the proposal work root prevents re-billing
+                    # of already-finished rounds. The cleaned checkpoint is persisted so
+                    # the released reservation can never be double-released later.
                     self._release_reservation(job)
                     job["checkpoint"] = {
                         key: value
                         for key, value in (job.get("checkpoint") or {}).items()
                         if key != "reservation"
                     }
+                    job["updated_at"] = _now()
+                    self.store.write_record("jobs", str(job["id"]), job)
                 resumable.append(job)
-        for job in sorted(resumable, key=lambda item: item.get("created_at", "")):
-            self._queue.put(str(job["id"]))
+        # C.4.4: the queue is ordered by session_end_at (fallback created_at for legacy
+        # records written before this field existed).
+        for job in sorted(
+            resumable,
+            key=lambda item: (str(item.get("session_end_at") or item.get("created_at") or ""), str(item["id"])),
+        ):
+            self._push(str(job["id"]))
         if resumable:
             self.store.append_log("jobs_recovered", count=len(resumable))
+        self._sweep_deferred_candidates()
 
-    def enqueue(self, session: dict, *, force: bool = False) -> dict | None:
+    def enqueue(
+        self,
+        session: dict,
+        *,
+        force: bool = False,
+        deferred_ingest: bool = False,
+    ) -> dict | None:
+        # FR-C2 idempotency: the job id hashes host + session_id + session_end_at, so the
+        # dedupe query must include the host dimension too; two hosts using the same
+        # session id never dedupe against each other.
         existing = [
-            job for job in self.store.list_records("jobs") if job.get("session_id") == session.get("id")
+            job
+            for job in self.store.list_records("jobs")
+            if job.get("session_id") == session.get("id") and job.get("host") == session.get("host")
         ]
         if existing:
             return existing[0]
@@ -219,6 +431,9 @@ class JobRunner:
             "host": session.get("host"),
             "project_id": session.get("project_id"),
             "project": session.get("project"),
+            # C.4.4: the queue is ordered by session_end_at, not by wall-clock enqueue
+            # time (spooled late events would otherwise cut the line).
+            "session_end_at": session.get("ended_at") or _now(),
             "state": "queued",
             "created_at": _now(),
             "updated_at": _now(),
@@ -229,13 +444,16 @@ class JobRunner:
             "checkpoint": {"stage": "queued"},
             "error": None,
             "force": bool(force),
+            # C4 (FR-C2 p95): the hook path persists a pending stub and defers the heavy
+            # transcript parse/redaction to the worker's triage stage.
+            "deferred_ingest": bool(deferred_ingest),
             "dir": str(job_dir),
         }
         self.store.write_record("jobs", job_id, job)
         session["job_id"] = job_id
         session["status"] = "queued"
         self.store.write_record("sessions", str(session["id"]), session)
-        self._queue.put(job_id)
+        self._push(job_id)
         self.store.append_log("job_enqueued", job_id=job_id, session_id=session.get("id"))
         return job
 
@@ -282,7 +500,12 @@ class JobRunner:
             "projects", str(ProjectManager(self.store).for_root(Path(context.project_root or context.workspace))["id"])
         ) or {}
         blocked_reason = ""
-        if paused:
+        if project.get("never_learn"):
+            # §5.8: "永不学习此项目" is absolute — never_learn blocks analysis even when
+            # manual=True. The session is still recorded with a visible blocked reason
+            # (one record per session), but no job is enqueued and no content is stored.
+            blocked_reason = "never_learn"
+        elif paused:
             blocked_reason = "paused"
             if self.attention.state().get("vacation"):
                 self.attention.note_vacation_skip()
@@ -304,12 +527,15 @@ class JobRunner:
                 "session_id": context.session_id,
                 "queued": False,
             }
+        metadata_only = blocked_reason == "never_learn" or (
+            blocked_reason == "paused" and recording != "full"
+        )
         session = save_session(
             self.store,
             context,
             source_workspace=source_workspace or Path(context.workspace),
             session_workspace=self.store.home / "sessions" / context.session_id / "workspace",
-            include_content=not (blocked_reason == "paused" and recording != "full"),
+            include_content=not metadata_only,
         )
         self.attention.session_ended(context.session_id)
         if blocked_reason:
@@ -328,6 +554,9 @@ class JobRunner:
         except Exception as exc:
             self.store.append_log("trial_update_failed", session_id=session["id"], error=str(exc))
         job = self.enqueue(session, force=manual)
+        # C.4.4: an ingest happened, so deferred auto-apply entries get a chance to run
+        # now that (possibly different) quiet/custom windows may have opened.
+        self._sweep_deferred_candidates()
         return {
             "captured": True,
             "session_id": session["id"],
@@ -335,12 +564,287 @@ class JobRunner:
             "queued": True,
         }
 
-    # --- worker ---------------------------------------------------------------
-    def _work(self) -> None:
-        while not self._stop.is_set():
+    # --- fast session-end intake (FR-C2 enqueue p95 < 100 ms) -------------------
+    def session_end_fast(self, host: str, payload: dict) -> dict:
+        """Hook-path intake: validate cheap, spool raw, persist a pending stub, enqueue.
+
+        The transcript parse/redaction (``ingest`` + ``save_session`` content) moves to
+        the worker's triage stage so a multi-MB session file can never stall the host's
+        SessionEnd hook. Preserved invariants: incognito intercepts before any record,
+        host+session_id+session_end_at idempotency, duplicate-SessionEnd job link,
+        pause/vacation/never_learn exceptions, and no lost records on host exit (the raw
+        payload spool plus the queued stub both survive and recover).
+        """
+        events_path = str(payload.get("events_path") or "")
+        workspace = str(payload.get("workspace") or payload.get("project_root") or "")
+        project_root = str(payload.get("project_root") or workspace)
+        manual = bool(payload.get("manual"))
+        session_id = str(payload.get("session_id") or "").strip()
+        if not session_id:
+            # C.4.1: a missing id must stay stable across duplicate deliveries, so hash
+            # the source coordinates instead of using the current time.
+            session_id = engine_store.sha256_text(f"{host}\0{events_path}\0{workspace}")[:16]
+        ended_at = _iso(payload.get("ended_at")) or _now()
+        started_at = _iso(payload.get("started_at")) or ""
+        if not started_at:
+            active = next(
+                (
+                    item
+                    for item in self.attention.state().get("active_sessions", [])
+                    if isinstance(item, dict) and item.get("session_id") == session_id
+                ),
+                None,
+            )
+            started_at = str((active or {}).get("started_at") or "") or _now()
+        self.attention.apply_pending_incognito(session_id, started_at)
+        if self.attention.is_incognito(session_id) or self.attention.was_incognito(session_id):
+            self.attention.consume_incognito(session_id)
+            self.store.append_log("session_incognito", host=host, session_id=session_id)
+            self.attention.session_ended(session_id)
+            return {"captured": False, "reason": "incognito", "session_id": session_id}
+        existing = self.store.read_record("sessions", session_id)
+        if isinstance(existing, dict) and existing.get("job_id"):
+            self.attention.session_ended(session_id)
+            return {
+                "captured": True,
+                "deduplicated": True,
+                "session_id": existing.get("id"),
+                "job_id": existing.get("job_id"),
+                "queued": existing.get("status") in ("queued", "analyzing", "paused"),
+            }
+        if isinstance(existing, dict) and existing.get("status") in (
+            "disabled",
+            "paused",
+            "project_disabled",
+            "sensitive_project",
+            "never_learn",
+        ) and not manual:
+            self.attention.session_ended(session_id)
+            return {
+                "captured": True,
+                "deduplicated": True,
+                "session_id": existing.get("id"),
+                "queued": False,
+                "reason": existing.get("status"),
+            }
+        settings = self.settings.load()
+        paused = self.attention.is_paused()
+        project = self.projects.for_root(Path(project_root or workspace or "."))
+        blocked_reason = ""
+        if project.get("never_learn"):
+            blocked_reason = "never_learn"
+        elif paused:
+            blocked_reason = "paused"
+            if self.attention.state().get("vacation"):
+                self.attention.note_vacation_skip()
+        elif not manual:
+            if not settings.get("enabled", True):
+                blocked_reason = "disabled"
+            elif project and not project.get("enabled", True):
+                blocked_reason = "project_disabled"
+            elif project and project.get("sensitive"):
+                blocked_reason = "sensitive_project"
+        if blocked_reason and blocked_reason != "paused":
+            # Blocked sessions never enter the p95-critical enqueue path; keep the exact
+            # legacy behavior (full parse + record, no job) for them.
+            context = ingest(
+                host=host,
+                events_path=Path(events_path),
+                workspace=Path(workspace),
+                project_root=Path(project_root or workspace),
+                end_reason=payload.get("end_reason"),
+                user_turns=payload.get("user_turns"),
+            )
+            context.session_id = session_id
+            return self.handle_session_end(
+                context,
+                source_workspace=Path(str(payload.get("source_workspace") or workspace)),
+                manual=manual,
+            )
+        recording = str(settings.get("privacy", {}).get("paused_session_recording", "minimal"))
+        if blocked_reason == "paused" and recording == "none":
+            self.attention.session_ended(session_id)
+            return {
+                "captured": False,
+                "reason": "paused_not_recorded",
+                "session_id": session_id,
+                "queued": False,
+            }
+        if blocked_reason == "paused":
+            # Metadata-only record (unchanged semantics): cheap, no transcript read.
+            stub = self._session_stub(host, payload, session_id, ended_at, started_at, project, settings)
+            stub["status"] = "paused"
+            stub["job_id"] = None
+            self.store.write_record("sessions", session_id, stub)
+            self.attention.session_ended(session_id)
+            return {
+                "captured": True,
+                "session_id": session_id,
+                "queued": False,
+                "reason": "paused",
+            }
+        # 1) spool the raw payload first so nothing is lost if the host exits mid-request;
+        spool_path = self._spool_raw_session_end(host, payload)
+        # 2) pending stub SessionRecord (one record per session, immediate, tiny writes);
+        stub = self._session_stub(host, payload, session_id, ended_at, started_at, project, settings)
+        stub["spool_path"] = str(spool_path)
+        # 3) idempotent enqueue; 4) return. Worker triage performs the full ingest.
+        job = self.enqueue(stub, force=manual, deferred_ingest=True)
+        self.attention.session_ended(session_id)
+        return {
+            "captured": True,
+            "session_id": session_id,
+            "job_id": job.get("id") if job else None,
+            "queued": True,
+        }
+
+    def _spool_raw_session_end(self, host: str, payload: dict) -> Path:
+        spool = self.store.home / "spool"
+        spool.mkdir(parents=True, exist_ok=True)
+        path = spool / f"ingest-{engine_store.utc_stamp()}-{os.getpid()}-{time.time_ns()}.json"
+        engine_store.atomic_write_json(
+            path,
+            {
+                "type": "session-end",
+                "payload": {**payload, "host": host},
+                "at": engine_store.utc_now(),
+                "spooled": True,
+                "retained_for_ingest": True,
+            },
+        )
+        return path
+
+    def _session_stub(
+        self,
+        host: str,
+        payload: dict,
+        session_id: str,
+        ended_at: str,
+        started_at: str,
+        project: dict,
+        settings: dict,
+    ) -> dict:
+        from .session_import import crash_from_exit
+
+        workspace = str(payload.get("workspace") or payload.get("project_root") or "")
+        project_root = str(payload.get("project_root") or workspace)
+        crash = bool(payload.get("crash")) or crash_from_exit(payload.get("exit_code"))
+        end_reason = str(payload.get("end_reason") or "unknown")
+        effective = effective_settings(settings, project)
+        return {
+            "version": 1,
+            "id": session_id,
+            "host": host,
+            "project_id": project.get("id"),
+            "project": str(Path(project_root or workspace or ".").resolve()),
+            "workspace": str(self.store.home / "sessions" / session_id / "workspace"),
+            "source_workspace": str(
+                Path(str(payload.get("source_workspace") or workspace or project_root or ".")).resolve()
+            ),
+            "events_path": str(payload.get("events_path") or ""),
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "end_reason": end_reason,
+            # signals.crash (interface contract): derived conservatively from the
+            # wrapper/host end_reason + exit code, see crash_from_exit() for the mapping.
+            "signals": {"crash": True} if crash else {},
+            "user_turns": [],
+            "trajectory_summary": "",
+            "content_recorded": False,
+            "usage": {},
+            "cost_usd": None,
+            "status": "pending",
+            "ingest_state": "pending",
+            "job_id": None,
+            "redaction": None,
+            # C.4.4 / trial baseline: the effective project domain is fixed at intake.
+            "domain": str(effective.get("domain") or project.get("domain") or "general"),
+            "manual": bool(payload.get("manual")),
+            "source": str(payload.get("source") or "host-event"),
+            "created_at": _now(),
+        }
+
+    def complete_deferred_ingest(self, job: dict, session: dict) -> dict:
+        """Worker-side full ingest for a pending stub (C4): parse, redact, complete the
+        SessionRecord, then run the trial observation exactly where the sync path runs it.
+        """
+        if session.get("ingest_state") != "pending":
+            return session
+        context = ingest(
+            host=str(session.get("host")),
+            events_path=Path(str(session.get("events_path") or "")),
+            workspace=Path(str(session.get("source_workspace") or session.get("workspace") or ".")),
+            project_root=Path(str(session.get("project") or ".")),
+            end_reason=str(session.get("end_reason") or "unknown"),
+        )
+        # The stub already fixed the idempotency identity (host + session id + end time);
+        # the parsed context must not rewrite it.
+        context.session_id = str(session.get("id"))
+        if not context.ended_at:
+            context.ended_at = str(session.get("ended_at") or _now())
+        crash = bool((session.get("signals") or {}).get("crash"))
+        completed = save_session(
+            self.store,
+            context,
+            source_workspace=Path(str(session.get("source_workspace") or session.get("workspace"))),
+            session_workspace=Path(str(session.get("workspace"))),
+            include_content=True,
+        )
+        completed["signals"] = {
+            **(completed.get("signals") or {}),
+            **({"crash": True} if crash else {}),
+        }
+        completed["status"] = "queued"
+        completed["job_id"] = job.get("id")
+        completed["ingest_state"] = "recorded"
+        completed["domain"] = str(session.get("domain") or completed.get("domain") or "general")
+        self.store.write_record("sessions", str(completed["id"]), completed)
+        spool_path = str(session.get("spool_path") or "")
+        if spool_path:
             try:
-                job_id = self._queue.get(timeout=0.5)
-            except queue.Empty:
+                Path(spool_path).unlink()
+            except OSError:
+                pass
+        try:
+            self.analyzer.candidates.observe_session(completed)
+        except Exception as exc:
+            self.store.append_log("trial_update_failed", session_id=completed["id"], error=str(exc))
+        self._sweep_deferred_candidates()
+        return completed
+
+    # --- worker ---------------------------------------------------------------
+    def _rescan_queued_jobs(self) -> None:
+        """C1: cross-process queue handoff.
+
+        Non-primary host processes enqueue through their own loopback server and write
+        ``state == "queued"`` job JSON to the shared store, but they never start a worker.
+        The elected primary must therefore discover those on-disk records instead of
+        only draining its own in-memory queue, otherwise a second host's sessions stall
+        until either process restarts.
+        """
+        now = time.monotonic()
+        if now - self._last_rescan < RESCAN_INTERVAL_S:
+            return
+        self._last_rescan = now
+        if not self._is_primary_worker():
+            return
+        with self._lock:
+            known = set(self._pending)
+            running = self._running_id
+        for record in self.store.list_records("jobs", limit=200):
+            if record.get("state") != "queued":
+                continue
+            job_id = str(record.get("id"))
+            if job_id in known or job_id == running:
+                continue
+            self._push(job_id)
+
+    def _work(self) -> None:
+        _lower_thread_priority()
+        while not self._stop.is_set():
+            job_id = self._pop(timeout=0.5)
+            if job_id == "empty":
+                self._rescan_queued_jobs()
                 continue
             if job_id is None:
                 break
@@ -356,15 +860,29 @@ class JobRunner:
         job = self.store.read_record("jobs", job_id)
         if not isinstance(job, dict) or job.get("state") not in ("queued", "paused"):
             return
-        if self._stop.is_set() or job_id in self._cancel:
+        # C2 (stop-vs-cancel race): a queued-but-not-started job must distinguish the
+        # user's cancel intent from a host exit. Host exit pauses the job so it resumes
+        # on the next start; only an explicit cancel is terminal ``canceled``.
+        if job_id in self._cancel:
             self._mark_canceled(job)
+            return
+        if self._stop.is_set():
+            self._mark_paused(job_id, reason="host_exit")
             return
         session = self.store.read_record("sessions", str(job.get("session_id")))
         if not isinstance(session, dict):
             self._fail(job, ConsumerError("NOT_FOUND", "会话记录不存在。", "重新产生一次会话。"))
             return
+        project = self.store.read_record("projects", str(session.get("project_id"))) or {}
+        if project.get("never_learn"):
+            # §5.8: never_learn blocks analysis even for retried/manual jobs; close the
+            # job visibly instead of running the model.
+            self._finish(job, session, {"state": "noop", "reason": "never_learn", "cost_usd": 0.0})
+            return
         with self._lock:
             self._running_id = job_id
+        self._cpu_base = time.process_time()
+        self._resource_hit = ""
         job["state"] = "running"
         job["attempts"] = int(job.get("attempts", 0) or 0) + 1
         job["started_at"] = job.get("started_at") or _now()
@@ -372,13 +890,25 @@ class JobRunner:
         self.store.write_record("jobs", job_id, job)
         session["status"] = "analyzing"
         self.store.write_record("sessions", str(session.get("id")), session)
+        violation = self._resource_violation()
+        if violation:
+            self._fail(job, _resource_error(violation), session=session)
+            with self._lock:
+                self._running_id = None
+            return
         try:
+            if job.get("deferred_ingest") or session.get("ingest_state") == "pending":
+                # C4: the heavy transcript parse/redaction happens here in the worker,
+                # between-stage resource accounting included.
+                session = self.complete_deferred_ingest(job, session)
+                self._raise_if_resource_hit()
             result = self.analyzer.run(
                 job,
                 session,
-                should_stop=self._stop_requested,
+                should_stop=self._stage_gate,
                 force=bool(job.get("force")),
             )
+            self._raise_if_resource_hit()
             if job_id in self._cancel:
                 self._mark_canceled(job)
             elif self._stop.is_set() or self._yield.is_set():
@@ -386,8 +916,14 @@ class JobRunner:
             else:
                 self._finish(job, session, result)
         except ConsumerError as exc:
-            if exc.code == "JOB_CANCELED":
-                if self._stop.is_set() or self._yield.is_set():
+            if exc.code == RESOURCE_LIMIT_CODE:
+                # FR-C3: resource ceilings are deterministic; fail visibly with the
+                # actionable error. The manual retry path (failed → queued) stays open.
+                self._fail(job, exc, session=session)
+            elif exc.code == "JOB_CANCELED":
+                if self._resource_hit:
+                    self._fail(job, _resource_error(self._resource_hit), session=session)
+                elif self._stop.is_set() or self._yield.is_set():
                     self._mark_paused(job_id, reason="host_exit" if self._stop.is_set() else "worker_handoff")
                 else:
                     self._mark_canceled(job)
@@ -401,7 +937,7 @@ class JobRunner:
                 job["error"] = exc.to_dict()
                 job["updated_at"] = _now()
                 self.store.write_record("jobs", job_id, job)
-                self._queue.put(job_id)
+                self._push(job_id)
             else:
                 self._fail(job, exc, session=session)
         except Exception as exc:
@@ -411,7 +947,7 @@ class JobRunner:
                 job["error"] = wrapped.to_dict()
                 job["updated_at"] = _now()
                 self.store.write_record("jobs", job_id, job)
-                self._queue.put(job_id)
+                self._push(job_id)
             else:
                 self._fail(job, wrapped, session=session)
         finally:
@@ -421,6 +957,17 @@ class JobRunner:
                 current = self.store.read_record("jobs", job_id)
                 if isinstance(current, dict) and current.get("state") in ("running", "queued"):
                     self._mark_paused(job_id, reason="host_exit")
+
+    def _transition_ok(self, job_id: str, target: str) -> bool:
+        """C.4.3: every persisted state write is validated against the shared table."""
+        current = self.store.read_record("jobs", str(job_id))
+        state = str(current.get("state")) if isinstance(current, dict) else ""
+        if not state or state == target:
+            return True
+        if target in ALLOWED_TRANSITIONS.get(state, set()):
+            return True
+        self.store.append_log("job_illegal_transition", job_id=job_id, frm=state, to=target)
+        return False
 
     def _finish(self, job: dict, session: dict, result: dict) -> None:
         if self._stop.is_set():
@@ -436,6 +983,8 @@ class JobRunner:
             # stopped and can be retried explicitly after the user confirms the preview.
             "needs_confirm": "canceled",
         }.get(state, state)
+        if not self._transition_ok(job["id"], str(job["state"])):
+            return
         job["candidate_id"] = result.get("candidate_id")
         job["cost_usd"] = result.get("cost_usd", 0.0)
         job["reason"] = result.get("reason", "")
@@ -460,6 +1009,8 @@ class JobRunner:
         )
 
     def _fail(self, job: dict, exc: ConsumerError, *, session: dict | None = None) -> None:
+        if not self._transition_ok(job["id"], "failed"):
+            return
         self._release_reservation(job)
         job["state"] = "failed"
         job["error"] = exc.to_dict()
@@ -483,7 +1034,7 @@ class JobRunner:
         job = self.store.read_record("jobs", job_id)
         if not isinstance(job, dict):
             return
-        if job.get("state") in ("running", "queued"):
+        if job.get("state") in ("running", "queued") and self._transition_ok(job_id, "paused"):
             self._release_reservation(job)
             job["state"] = "paused"
             job["reason"] = reason
@@ -493,6 +1044,8 @@ class JobRunner:
             self.store.append_log("job_paused", job_id=job_id, reason=reason)
 
     def _mark_canceled(self, job: dict) -> None:
+        if not self._transition_ok(job["id"], "canceled"):
+            return
         self._release_reservation(job)
         job["state"] = "canceled"
         job["updated_at"] = _now()
@@ -509,13 +1062,22 @@ class JobRunner:
             raise ConsumerError("NOT_FOUND", "任务不存在。", "刷新历史页。")
         if job.get("state") in ("queued", "running", "paused"):
             return job
+        # C.4.3: retry is only legal from a terminal non-progress state. Jobs whose
+        # candidate already advanced the harness (needs_apply/applied/trial/kept/
+        # reverted) must never be re-opened through this path.
+        if job.get("state") not in RETRYABLE_STATES or not self._transition_ok(job_id, "queued"):
+            raise ConsumerError(
+                "INVALID_STATE",
+                "这个任务已经进入候选生命周期，不能直接重试。",
+                "请在历史页查看候选，或重新发起一次分析。",
+            )
         job["state"] = "queued"
         job["force"] = bool(force or job.get("force"))
         job["error"] = None
         job["attempts"] = 0
         job["updated_at"] = _now()
         self.store.write_record("jobs", job_id, job)
-        self._queue.put(job_id)
+        self._push(job_id)
         self.store.append_log("job_retry", job_id=job_id)
         return job
 
@@ -531,3 +1093,84 @@ class JobRunner:
             self.store.append_log("job_cancel_requested", job_id=job_id)
             return {**job, "cancel_requested": True}
         raise ConsumerError("INVALID_STATE", "这个任务已经结束，不能取消。", "刷新历史页。")
+
+    # --- deferred auto-apply sweep (C.4.4 "窗口外排队，超 7 天过期") --------------
+    @staticmethod
+    def _auto_apply_window_open(effective: dict) -> bool:
+        """Mirror of the analyzer's window gate: the analyzer defers (instead of
+        applying) when this returns False, so the sweep applies exactly when the
+        original auto-apply decision would have passed. All other guards
+        (auto_apply on, trust level, auto_rollback, base hash, policy) are re-checked
+        by ``candidates.apply(..., automatic=True)`` itself.
+        """
+        window = effective.get("auto_apply_window", "any")
+        if window == "any":
+            return True
+        if window == "quiet":
+            quiet = (effective.get("cadence") or {}).get("quiet_hours")
+            return AttentionManager._in_quiet_hours(quiet, datetime.now().astimezone())
+        if window == "custom":
+            cadence = effective.get("cadence") or {}
+            custom = [
+                cadence.get("auto_apply_window_start", "22:00"),
+                cadence.get("auto_apply_window_end", "08:00"),
+            ]
+            return AttentionManager._in_quiet_hours(custom, datetime.now().astimezone())
+        return True
+
+    def _sweep_deferred_candidates(self) -> None:
+        """Apply or expire candidates the analyzer deferred because the window closed.
+
+        Only the elected primary worker touches harness files; other processes leave the
+        deferred entries for the primary's next sweep (worker start or session-end
+        ingest). Expired entries keep their history with ``error="auto_apply_expired"``.
+        """
+        try:
+            if not self._is_primary_worker():
+                return
+        except Exception:
+            return
+        settings = self.settings.load()
+        now = datetime.now(timezone.utc)
+        candidates = self.analyzer.candidates
+        for record in self.store.list_records("candidates"):
+            if not record.get("auto_apply_deferred") or record.get("state") != "needs_apply":
+                continue
+            candidate_id = str(record.get("id"))
+            created = _parse_iso(record.get("created_at"))
+            if created and now - created > timedelta(days=DEFERRED_AUTO_APPLY_TTL_DAYS):
+                record["auto_apply_deferred"] = False
+                record["error"] = "auto_apply_expired"
+                record["expired_at"] = _now()
+                record["updated_at"] = _now()
+                self.store.write_record("candidates", candidate_id, record)
+                self.store.append_log("auto_apply_expired", candidate_id=candidate_id)
+                continue
+            project = self.store.read_record("projects", str(record.get("project_id"))) or {}
+            effective = effective_settings(settings, project)
+            if not self._auto_apply_window_open(effective):
+                continue
+            try:
+                candidates.apply(candidate_id, confirm=True, automatic=True)
+                self.store.append_log("candidate_auto_applied_deferred", candidate_id=candidate_id)
+            except ConsumerError as exc:
+                if exc.code in ("CANDIDATE_STALE", "APPLY_CONFLICT", "CANDIDATE_UNSAFE", "INVALID_STATE",
+                                "CANDIDATE_NOT_FOUND"):
+                    # Terminal: retrying every sweep cannot succeed, so stop deferring.
+                    fresh = self.store.read_record("candidates", candidate_id)
+                    if isinstance(fresh, dict) and fresh.get("auto_apply_deferred"):
+                        fresh["auto_apply_deferred"] = False
+                        fresh["error"] = exc.code
+                        fresh["updated_at"] = _now()
+                        self.store.write_record("candidates", candidate_id, fresh)
+                    self.store.append_log(
+                        "auto_apply_deferred_stopped", candidate_id=candidate_id, code=exc.code
+                    )
+                else:
+                    self.store.append_log(
+                        "auto_apply_deferred_failed", candidate_id=candidate_id, code=exc.code
+                    )
+            except Exception as exc:
+                self.store.append_log(
+                    "auto_apply_deferred_failed", candidate_id=candidate_id, error=str(exc)
+                )

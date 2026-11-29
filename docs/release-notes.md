@@ -1,3 +1,106 @@
+# Release notes — v0.6.0 (Windows 10/11 x64)
+
+## Audience and positioning
+
+- The product now targets everyday **AI developers** who write code with dsh / Claude Code /
+  Codex (PRD v0.6 §0.1), replacing the v0.5 "general users (P1)" framing. Quiet defaults and
+  safety guarantees are unchanged; the CLI is no longer deliberately hidden — developers can
+  use `morphd` and the NPM launcher for diagnostics, but every setting remains completable in
+  the Web UI.
+
+## Distribution: npx primary / portable required / NSIS optional
+
+- **Primary entry**: `npx @harness2-morphd/cli@latest setup` (+ `doctor` / `update` /
+  `uninstall`). One command, Node >=20, no Python, no compiler, no administrator rights, no
+  global residue.
+- **Required desktop artifact**: the install-free `harness2-morphd-portable.exe`.
+- **Optional artifact**: `harness2-morphd-setup.exe` (per-user NSIS). The release pipeline now
+  treats NSIS as optional (`-PortableOnly` skips it) and `verify_release.ps1` fails if the
+  required portable artifact is missing.
+- **Offline / intranet mirror**: the packages never download at runtime, so
+  `npm install -g harness2-morphd-cli-<ver>.tgz` plus the `win32-x64` tarball, or
+  `npm install --registry=<mirror>`, work fully offline (see README and docs/help.md).
+
+## Portability guarantees (PRD §4.3 / FR-C15)
+
+- Runs from any directory including removable disks; no registry writes, no system-directory
+  writes, no elevation.
+- Data directory precedence: `--data-dir <path>` > `--portable` (`morphd-data` next to the
+  exe) > `MORPHD_HOME` > `%USERPROFILE%\.morphd`. The CLI launcher `serve` accepts the
+  equivalent `--home <dir>`.
+- Delete-to-uninstall: removing the exe and the data directory leaves nothing behind; host
+  adaptations are still restored precisely by `uninstall` from the install record.
+- Same engine, config format, data directory and UI as the npx path — no per-shell feature
+  drift is allowed.
+
+## Setup confirms before adapting
+
+- `npx setup` (and the portable first-run flow) now confirms host adaptation **before any
+  write**, per PRD §4.4 用户确认才适配: interactive y/N prompt describing what will be backed
+  up, changed and how to revert; `--yes` for non-interactive runs; without a TTY the UI opens
+  for confirmation. Implemented in this release; clean-machine acceptance is tracked as `n/a`
+  in `docs/verification.md`.
+
+## Binding defaults unchanged
+
+Advisor + Conservative + auto-apply off + in-app notifications only (system notifications off)
++ weekly cap 2 suggestions + quiet hours 22:00–08:00 + 30-day retention + telemetry off +
+three colors + radii 4/6/8/10 (primary 8, max 10).
+
+## Support matrix
+
+| Component | Baseline | Accepted range / notes |
+|---|---|---|
+| Platform | Windows 10/11 x64 | Only supported platform |
+| Node (NPM installer) | `>=20` | Portable exe needs no Node |
+| Python (source build only) | 3.12 / 3.13 | End users need no Python |
+| Harness² | `1cfe254e8d25` | Pinned, vendored unmodified |
+| dsh | `0.2.1-rc.2` | Any `0.2.x` (major.minor gate); native plugin beta |
+| Claude Code | `2.1.302` | Any `2.1.x` |
+| Codex | `0.144.6` | Any `0.144.x`; never bypass flags |
+
+See [`compatibility.md`](compatibility.md) for upgrade rules and host limitations.
+
+## Migration 0.5 → 0.6
+
+- Local data format stays at `version: 1`; migrations are idempotent, run on load, back up
+  before writing and roll back on failure, and preserve unknown fields. No manual data
+  migration is required.
+- After upgrading, re-run `npx @harness2-morphd/cli@latest setup` (or start the portable exe
+  once) to refresh wrapper/hook registration and the install record. Keychain references keep
+  the same `keychain:morphd:provider:<id>` format; keys are never migrated in plaintext.
+- Downgrade / rollback procedure: first use Hosts → restore-original-harness (earliest pinned
+  snapshot) if you want applied candidates reverted, then run `uninstall` to restore host
+  backups and remove wrappers/hooks, then install the 0.5 package or older portable exe. The
+  data directory stays readable by 0.5 (schema version unchanged); delete `%USERPROFILE%\.morphd`
+  (or the portable `morphd-data`) only if you accept losing history.
+
+## Known limitations (v0.6)
+
+- Artifacts remain **unsigned by default** (Authenticode pending); SmartScreen may warn. Real
+  signed-release, clean-machine install/uninstall and GUI evidence stay `n/a` — see
+  [`verification.md`](verification.md).
+- Portability acceptance on a real machine — running the portable exe from an arbitrary
+  directory / removable disk, the data directory next to the exe via `--data-dir`/`--portable`,
+  and delete-to-uninstall zero residue — is implemented but **verification pending** (no clean
+  VM/GUI automation in this environment; `n/a` rows registered in `docs/verification.md`).
+- Optional telemetry is a **reserved toggle**: this release implements no outbound telemetry at
+  all, so enabling it is a no-op (default off; see ADR-0011 and `docs/prd-mapping.md`).
+- dsh native plugin integration and Claude/Codex lifecycle remain beta pending real-host
+  evidence; wrapper fallbacks are used without pretending native support.
+- Anthropic/Gemini wire formats, JSON patch mode, fallback ordering, refusal non-bypass and
+  `max_attempts` retry charging are covered by the local fake provider in
+  `tests/test_prd06_byok.py`; real provider credentials/endpoints remain `n/a`.
+
+## Packaging / release status (v0.6)
+
+- Engine version is now `0.6.0`; the local API stays v1.
+- The release version gate checks all five package.json files, `pyproject.toml`,
+  `APP_VERSION`, `morphd/__init__.py` `__version__` and the CLI `VERSION` constant
+  (build_release.ps1 and CI mirror each other).
+
+---
+
 # Release notes — v0.5.0 (Windows 10/11 x64)
 
 ## Added

@@ -2,7 +2,8 @@
 param(
     [switch]$SkipTests,
     [string]$ElectronMirror = "",
-    [string]$BuilderMirror = ""
+    [string]$BuilderMirror = "",
+    [switch]$PortableOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,6 +35,14 @@ if ($pyproject -notmatch '(?m)^version = "([^"]+)"' -or $Matches[1] -ne $version
 $consumerInit = Get-Content (Join-Path $root "morphd\consumer\__init__.py") -Raw
 if ($consumerInit -notmatch 'APP_VERSION = "([^"]+)"' -or $Matches[1] -ne $version) {
     throw "Version mismatch: morphd/consumer/__init__.py does not declare $version."
+}
+$engineInit = Get-Content (Join-Path $root "morphd\__init__.py") -Raw
+if ($engineInit -notmatch '__version__ = "([^"]+)"' -or $Matches[1] -ne $version) {
+    throw "Version mismatch: morphd/__init__.py does not declare $version."
+}
+$cliSource = Get-Content (Join-Path $root "packages\cli\src\index.ts") -Raw
+if ($cliSource -notmatch 'const VERSION = "([^"]+)"' -or $Matches[1] -ne $version) {
+    throw "Version mismatch: packages/cli/src/index.ts does not declare $version."
 }
 
 if (-not $SkipTests) {
@@ -78,6 +87,7 @@ $electronArgs = @(
 )
 if ($ElectronMirror) { $electronArgs += @("-ElectronMirror", $ElectronMirror) }
 if ($BuilderMirror) { $electronArgs += @("-BuilderMirror", $BuilderMirror) }
+if ($PortableOnly) { $electronArgs += @("-PortableOnly") }
 & powershell @electronArgs
 if ($LASTEXITCODE -ne 0) { throw "Electron build failed" }
 
@@ -85,9 +95,10 @@ $electronRelease = Join-Path $root "consumer\electron\release"
 $electronArtifacts = Join-Path $release "electron"
 New-Item -ItemType Directory -Force -Path $electronArtifacts | Out-Null
 Get-ChildItem $electronRelease -File -Filter "*.exe" | Copy-Item -Destination $electronArtifacts -Force
+# PRD v0.6 / FR-C15: the portable exe is required; NSIS is optional.
 $installerFiles = @(Get-ChildItem $electronArtifacts -File -Filter "*.exe")
-if ($installerFiles.Count -lt 2) {
-    throw "Expected NSIS and portable installers, found $($installerFiles.Count) in $electronArtifacts."
+if (-not ($installerFiles | Where-Object { $_.Name -eq "harness2-morphd-portable.exe" })) {
+    throw "The required portable artifact harness2-morphd-portable.exe is missing in $electronArtifacts."
 }
 $installerFiles | ForEach-Object {
     Write-Host "installer: $($_.FullName)"

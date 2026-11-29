@@ -15,7 +15,7 @@ import { homedir, release } from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
 
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 const MIN_NODE = 20;
 const PLATFORM_PACKAGE = "@harness2-morphd/win32-x64";
 const require = createRequire(import.meta.url);
@@ -234,13 +234,17 @@ function help(): void {
   process.stdout.write(`morphd ${VERSION} (Windows 10/11 x64)
 
 Usage:
-  npx @harness2-morphd/cli@latest setup [--host dsh|claude-code|codex] [--project DIR]
+  npx @harness2-morphd/cli@latest setup [--host dsh|claude-code|codex] [--project DIR] [--yes]
   npx @harness2-morphd/cli@latest doctor
   npx @harness2-morphd/cli@latest status
   npx @harness2-morphd/cli@latest update [--yes]
   npx @harness2-morphd/cli@latest uninstall [--host KIND] [--delete-data]
-  npx @harness2-morphd/cli@latest serve [--open]
+  npx @harness2-morphd/cli@latest serve [--open] [--config-only]
   npx @harness2-morphd/cli@latest host <run|event> ...
+
+setup shows the discovered host, the paths it will back up or modify, and how to undo,
+then asks [y/N] before adapting. Pass --yes (or answer in the opened UI) to confirm
+non-interactively; without confirmation nothing is written.
 
 Environment:
   MORPHD_HOME          data directory (default %USERPROFILE%\\.morphd)

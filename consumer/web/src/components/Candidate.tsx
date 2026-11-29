@@ -52,6 +52,16 @@ export function candidateStateLabel(state: string, lang: "zh" | "en"): string {
   return item ? item[lang] : state;
 }
 
+function sessionClock(value: string | null | undefined, lang: "zh" | "en"): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  return new Intl.DateTimeFormat(lang === "zh" ? "zh-CN" : "en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
 export function CandidateCard({
   candidate,
   onOpen,
@@ -70,6 +80,22 @@ export function CandidateCard({
   const lang = useLang();
   const detailed = app.settings?.ui.style === "detailed";
   const applied = ["applied", "trial", "kept"].includes(candidate.state);
+  const [mutedBusy, setMutedBusy] = useState(false);
+
+  // FR-C13: project-level mute via the existing feedback endpoint (wave-2 reason
+  // "mute_project"); the engine suppresses presentation for this project thereafter.
+  const muteProject = async () => {
+    setMutedBusy(true);
+    try {
+      await api.feedback(candidate.id, "mute_project");
+      await app.refreshData();
+      app.toast("ok", "已静音此项目；可在首页或学习页恢复", "Project muted; unmute from the prompts on Home or Learning");
+    } catch (caught) {
+      app.handleError(caught);
+    } finally {
+      setMutedBusy(false);
+    }
+  };
   return (
     <article className="candidate-card">
       <div className="candidate-top">
@@ -86,13 +112,24 @@ export function CandidateCard({
             {l("预计影响", "Expected effect")}: {candidate.expected_effect}
           </p>
           {!compact || detailed ? <p className="sub">{candidate.risk}</p> : null}
-          {detailed ? (
-            <p className="sub">
-              {l("来源会话", "Source")}: {candidate.source?.session_id || "—"} ·{" "}
-              {l("纠正", "Corrections")} {candidate.source?.signals?.corrections ?? 0} ·{" "}
-              {l("工具循环", "Tool loops")} {candidate.source?.signals?.tool_loops ?? 0}
-            </p>
-          ) : null}
+          {/* PRD §5.3: even the concise card carries "来自 14:32 的会话：3 次纠正、1 次工具失败". */}
+          <p className="sub">
+            {l("来源", "Source")}:{" "}
+            {l(
+              `来自 ${sessionClock(candidate.source?.ended_at, lang)} 的会话：${
+                candidate.source?.signals?.corrections ?? 0
+              } 次纠正、${Math.max(
+                candidate.source?.signals?.tool_loops ?? 0,
+                candidate.source?.signals?.failures?.length ?? 0,
+              )} 次工具失败`,
+              `from the ${sessionClock(candidate.source?.ended_at, lang)} session: ${
+                candidate.source?.signals?.corrections ?? 0
+              } corrections, ${Math.max(
+                candidate.source?.signals?.tool_loops ?? 0,
+                candidate.source?.signals?.failures?.length ?? 0,
+              )} tool failures`,
+            )}
+          </p>
         </div>
         <div className="text-right stack-sm">
           <strong>{formatMoney(candidate.cost_usd, lang)}</strong>
@@ -130,6 +167,9 @@ export function CandidateCard({
             </Button>
             <Button size="sm" variant="ghost" icon="x" onClick={onIgnore}>
               {l("忽略", "Ignore")}
+            </Button>
+            <Button size="sm" variant="ghost" icon="privacy" onClick={() => void muteProject()} loading={mutedBusy}>
+              {l("静音项目", "Mute project")}
             </Button>
           </>
         ) : null}

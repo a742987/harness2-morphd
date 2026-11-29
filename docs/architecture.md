@@ -1,6 +1,6 @@
 # Architecture
 
-harness2-morphd v0.5 has two layers:
+harness2-morphd v0.6 has two layers:
 
 1. **Engine** (`morphd/`): the pinned Harness² recursion, runtime substrates/adapters, task
    contract, run evidence, metrics, budgets, security scanning, evaluation and promotion.
@@ -10,6 +10,12 @@ harness2-morphd v0.5 has two layers:
 
 The Web UI is a client. It contains no enforcement logic: all safety, budget, state-machine and
 policy decisions happen in the local engine/API.
+
+Consumer distribution is npx-primary (`@harness2-morphd/cli` + the SHA-verified
+`@harness2-morphd/win32-x64` engine package) with the install-free `harness2-morphd-portable.exe`
+as the required desktop artifact (NSIS `harness2-morphd-setup.exe` optional). The Python `morphd`
+CLI stays a diagnostic/advanced and enterprise entry point: ordinary setup never needs it, and
+every setting remains completable in the Web UI (PRD v0.6 §0.1/§4.3).
 
 ```
 Host process / wrapper

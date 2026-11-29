@@ -15,9 +15,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import store as engine_store
-from . import API_VERSION
-from .errors import ConsumerError
+from . import API_VERSION, APP_VERSION
+from .errors import ConsumerError, StoreError
+from .privacy import import_bundle
 from .service import ConsumerService
+from .settings import effective_settings
 
 MAX_BODY = 5 * 1024 * 1024
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -31,6 +33,30 @@ def _confirmed(payload: dict) -> bool:
     if payload.get("confirm") is not True:
         raise ConsumerError("INVALID_REQUEST", "这个操作需要再次确认。", "勾选确认后重试。")
     return True
+
+
+def _learning_settings(service: ConsumerService) -> dict:
+    """C.4.3: pause/resume/vacation respond with the Settings object (+_runtime sidecar)."""
+    payload = service.get_settings()
+    state = service.attention.state()
+    runtime = dict(payload.get("_runtime") or {})
+    runtime["last_vacation_skipped"] = int(state.get("last_vacation_skipped", 0) or 0)
+    payload["_runtime"] = runtime
+    return payload
+
+
+def _preview_response(preview: dict) -> dict:
+    """C.4.3: POST /api/privacy/preview → {payload, redactions} (labels list at top level)."""
+    redactions = preview.get("redactions") or {}
+    text_labels = set(redactions.get("text") or [])
+    for turn in preview.get("user_turns") or []:
+        text_labels.update(turn.get("redactions") or [])
+    labels: list[str] = []
+    if text_labels:
+        labels.append("turns/trajectory: " + ", ".join(sorted(text_labels)))
+    for item in redactions.get("files") or []:
+        labels.append(f"{item.get('path')}: " + ", ".join(item.get("labels") or []))
+    return {"payload": preview, "redactions": labels}
 
 
 def _newest_server(root: Path) -> dict | None:
@@ -173,7 +199,7 @@ class LocalServer:
 
 class ApiHandler(BaseHTTPRequestHandler):
     server_ref: LocalServer
-    server_version = "morphd/0.5"
+    server_version = f"morphd/{APP_VERSION}"
     sys_version = ""
 
     # --- plumbing -------------------------------------------------------------
@@ -294,6 +320,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             if method != "GET":
                 raise ConsumerError("NOT_FOUND", "接口不存在。", "刷新页面。")
             self._static(path)
+        except StoreError as exc:
+            # C.4.3: an unsafe record id (e.g. /api/sessions/%2e%2e) is a client error;
+            # StoreError's default INTERNAL code must not surface as HTTP 500.
+            self._error(
+                ConsumerError(
+                    "NOT_FOUND",
+                    "没有找到该记录。",
+                    "刷新页面后重试。",
+                    details={"reason": type(exc).__name__},
+                )
+            )
         except ConsumerError as exc:
             self._error(exc)
         except (BrokenPipeError, ConnectionResetError):
@@ -331,7 +368,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         parts = [unquote(part) for part in path.strip("/").split("/")][1:]  # drop 'api'
 
         if parts == ["status"] and method == "GET":
-            self._json(service.status())
+            payload = service.status()
+            # C.4.4: the learning block exposes the EFFECTIVE auto-apply flag — with the
+            # assistant trust level a non-conservative appetite disables auto-apply, and
+            # the UI must display what the engine will actually do, not the raw setting.
+            effective = effective_settings(service.settings_manager.load(), {})
+            learning = payload.setdefault("learning", {})
+            learning["auto_apply"] = bool(effective.get("auto_apply"))
+            learning["auto_apply_window"] = str(effective.get("auto_apply_window", "any"))
+            self._json(payload)
             return
         if parts == ["settings"]:
             if method == "GET":
@@ -398,13 +443,34 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
 
         if parts == ["sessions"] and method == "GET":
-            limit = int((query.get("limit") or ["100"])[0])
+            raw_limit = (query.get("limit") or ["100"])[0]
+            try:
+                limit = max(1, min(1000, int(raw_limit)))
+            except (TypeError, ValueError):
+                raise ConsumerError("INVALID_REQUEST", "limit 必须是整数。", "刷新页面后重试。")
             project_id = (query.get("project") or [None])[0]
             self._json(service.sessions_list(limit=limit, project_id=project_id))
             return
         if parts == ["sessions", "incognito"] and method == "POST":
             payload = self._body()
-            self._json(service.incognito(bool(payload.get("active")), payload.get("session_id")))
+            session_id = payload.get("session_id")
+            state = service.incognito(bool(payload.get("active")), session_id)
+            # C.4.3: respond with the {active} contract shape; the full runtime state
+            # stays available (additively) so a client never has to re-poll /api/status.
+            active = bool(
+                service.attention.is_incognito(str(session_id))
+                if session_id
+                else state.get("incognito_next")
+            )
+            self._json(
+                {
+                    "active": active,
+                    "state": {
+                        "next": bool(state.get("incognito_next")),
+                        "sessions": list(state.get("incognito_sessions") or []),
+                    },
+                }
+            )
             return
         if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "analyze" and method == "POST":
             payload = self._body()
@@ -438,7 +504,22 @@ class ApiHandler(BaseHTTPRequestHandler):
             elif parts[2] == "revert":
                 self._json(service.candidate_revert(parts[1], confirm=_confirmed(payload)))
             else:
-                self._json(service.candidate_feedback(parts[1], payload))
+                # §5.9: feedback also carries the presentation controls (mute_project /
+                # unmute_kind with an explicit kind). Wired straight to the manager so the
+                # extra `kind` field reaches attention.record_feedback.
+                result = service.candidates.feedback(
+                    parts[1],
+                    str(payload.get("reason") or ""),
+                    note=str(payload.get("note") or ""),
+                    kind=str(payload.get("kind") or ""),
+                )
+                self._json(
+                    {
+                        "ok": True,
+                        "attention": result.get("attention"),
+                        "candidate": service.public_candidate(result["candidate"]),
+                    }
+                )
             return
         if len(parts) == 3 and parts[0] == "candidates" and parts[2] == "diff" and method == "GET":
             diff = service.candidate_diff(parts[1])
@@ -455,27 +536,49 @@ class ApiHandler(BaseHTTPRequestHandler):
 
         if parts == ["learning", "pause"] and method == "POST":
             payload = self._body()
-            self._json({"state": service.pause(payload.get("until"))})
+            service.pause(payload.get("until"))
+            self._json(_learning_settings(service))
             return
         if parts == ["learning", "resume"] and method == "POST":
-            self._json({"state": service.resume()})
+            service.resume()
+            self._json(_learning_settings(service))
             return
         if parts == ["learning", "vacation"] and method == "POST":
             payload = self._body()
-            self._json({"state": service.vacation(bool(payload.get("active")))})
+            service.vacation(bool(payload.get("active")))
+            self._json(_learning_settings(service))
+            return
+        if parts == ["learning", "pause-and-restore"] and method == "POST":
+            payload = self._body()
+            self._pause_and_restore(payload)
             return
 
         if parts == ["privacy", "preview"] and method == "GET":
             session_id = (query.get("session_id") or [""])[0]
-            self._json(service.privacy_preview(session_id))
+            self._json(_preview_response(service.privacy_preview(session_id)))
             return
         if parts == ["privacy", "preview"] and method == "POST":
             payload = self._body()
-            self._json(service.privacy_preview(str(payload.get("session_id") or "")))
+            self._json(
+                _preview_response(service.privacy_preview(str(payload.get("session_id") or "")))
+            )
             return
         if parts == ["privacy", "delete"] and method == "POST":
             payload = self._body()
-            self._json(service.privacy_delete(payload, confirm=_confirmed(payload)))
+            removed = service.privacy_delete(payload, confirm=_confirmed(payload))
+            # C.4.3: {ok, removed}.
+            self._json({"ok": True, "removed": removed})
+            return
+        if parts == ["privacy", "import"] and method == "POST":
+            payload = self._body()
+            # C.4.2: schema-validated, version-migrated import with conflict confirmation.
+            self._json(
+                import_bundle(
+                    service.store,
+                    payload.get("bundle"),
+                    confirm=bool(payload.get("confirm")),
+                )
+            )
             return
         if parts == ["privacy", "export"] and method == "POST" and self._internal_token():
             self._json(service.privacy_export())
@@ -567,6 +670,43 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return
 
         raise ConsumerError("NOT_FOUND", "接口不存在。", "刷新页面或更新 harness2-morphd。")
+
+    # --- composite actions ------------------------------------------------------
+    def _pause_and_restore(self, payload: dict):
+        """FR-C9 one-click escape hatch: pause learning AND restore original harnesses.
+
+        One confirmed action; learning is disabled first so nothing new is generated,
+        then every adapted host/project gets its pre-morphd harness back. Per-project
+        restore failures (e.g. no snapshot yet) are reported without aborting the pause.
+        """
+        service = self.server_ref.service
+        _confirmed(payload)
+        service.settings_manager.save({"enabled": False})
+        host = str(payload.get("host") or "")
+        project_root = str(payload.get("project_root") or "")
+        restored: list[dict] = []
+        errors: list[dict] = []
+        try:
+            records = service.hosts.install_records()
+        except Exception:
+            records = []
+        if host:
+            records = [r for r in records if str(r.get("host") or "") == host]
+        for record in records:
+            kind = str(record.get("host") or "")
+            root = project_root or str(record.get("project_root") or "")
+            if not kind or not root:
+                continue
+            try:
+                result = service.candidates.restore_original(
+                    host=kind, project_root=root, confirm=True
+                )
+                restored.append({"host": kind, "snapshot_id": result.get("snapshot_id")})
+            except ConsumerError as exc:
+                errors.append({"host": kind, "code": exc.code, "message": exc.message})
+        response = _learning_settings(service)
+        response["_restore"] = {"restored": restored, "errors": errors}
+        self._json(response)
 
     # --- static ---------------------------------------------------------------
     def _static(self, path: str):

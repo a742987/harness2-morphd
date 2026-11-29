@@ -118,8 +118,12 @@ def _forbidden(rel: str) -> bool:
     path = PurePosixPath(rel)
     if any(part in (".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker") for part in path.parts):
         return True
-    name = path.name
-    if name in FORBIDDEN_NAMES or is_secret_path(rel):
+    name = path.name.lower()
+    # C.3.6 parity with sanitize.SECRET_FILE_PATTERNS: the candidate side refuses every
+    # ".env"-prefixed name (".env", ".env_backup", ".envold", …), not just the exact ".env"
+    # entry in FORBIDDEN_NAMES. is_secret_path already covers this via the shared
+    # patterns; the explicit check keeps candidates blocked even if that list changes.
+    if name in FORBIDDEN_NAMES or name.startswith(".env") or name.endswith(".env") or is_secret_path(rel):
         return True
     return any(rel == prefix or rel.startswith(prefix) for prefix in FORBIDDEN_PREFIXES)
 

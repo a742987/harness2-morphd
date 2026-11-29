@@ -24,6 +24,8 @@ export function Diagnostics() {
   const [busy, setBusy] = useState(false);
   const [safety, setSafety] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
+  const [pauseRestore, setPauseRestore] = useState(false);
+  const [restoreAck, setRestoreAck] = useState(false);
 
   const checkCopy = (check: { id?: string; name: string; detail: string }): { name: string; detail: string } => {
     if (check.id === "permissions") {
@@ -57,6 +59,7 @@ export function Diagnostics() {
     return JSON.stringify(
       {
         app_version: diag.app_version,
+        versions: diag.versions,
         permissions_ok: diag.permissions_ok,
         disk: diag.disk,
         checks: diag.checks,
@@ -100,6 +103,28 @@ export function Diagnostics() {
       await app.refreshData();
       setResetOpen(false);
       app.toast("ok", "学习记录已重置；Key 与设置保留", "Learning data reset; keys and settings kept");
+    } catch (caught) {
+      setError(caught);
+      app.handleError(caught);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // FR-C9: one combined control that both pauses learning and restores the default
+  // agent files. The endpoint returns the Settings object (with _runtime).
+  const runPauseAndRestore = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.pauseAndRestore({});
+      await app.refreshAll(true);
+      setPauseRestore(false);
+      app.toast(
+        "ok",
+        "已暂停学习并把工作方式文件恢复到最初的版本",
+        "Learning paused and the agent files restored to their earliest version",
+      );
     } catch (caught) {
       setError(caught);
       app.handleError(caught);
@@ -178,9 +203,16 @@ export function Diagnostics() {
       </Section>
 
       <div className="grid-2 mb-24">
-        <Section title={l("环境", "Environment")} subtitle={l("本地路径与权限。", "Local paths and permissions.")} className="mb-0">
+        <Section title={l("环境", "Environment")} subtitle={l("版本与权限；出于隐私不再显示数据目录绝对路径。", "Versions and permissions; the absolute data directory path is no longer shown for privacy.")} className="mb-0">
           <div className="stack-sm">
-            <KeyValue label={l("数据目录", "Data directory")}><span className="mono small wrap-anywhere">{diag?.home || "—"}</span></KeyValue>
+            <KeyValue label={l("版本", "Versions")}>
+              <span className="small">
+                {l("界面", "UI")} {diag?.versions?.app || diag?.app_version || "—"} ·{" "}
+                {l("接口", "API")} {diag?.versions?.api || "1"} ·{" "}
+                {l("配置", "Config")} v{app.settings?.version ?? "—"} ·{" "}
+                {l("宿主", "Hosts")} {diag?.versions?.hosts || app.status?.app_version || "—"}
+              </span>
+            </KeyValue>
             <KeyValue label={l("目录权限", "Directory permissions")}>
               {diag?.permissions_ok ? l("仅当前用户（0700）", "Current user only (0700)") : l("需要检查", "Check required")}
             </KeyValue>
@@ -239,8 +271,8 @@ export function Diagnostics() {
               <strong>{l("重置学习", "Reset learning")}</strong>
               <p className="sub">
                 {l(
-                  "删除建议、diff、任务与试用观察；不会回退已应用的 harness 文件，也不会删除 Key、设置、会话或快照。",
-                  "Deletes suggestions, diffs, jobs, and trial observations. Applied harness files, keys, settings, sessions, and snapshots remain.",
+                  "删除建议、diff、任务与试用观察；不会回退已应用的工作方式文件，也不会删除 Key、设置、会话或快照。",
+                  "Deletes suggestions, diffs, jobs, and trial observations. Applied agent-work files, keys, settings, sessions, and snapshots remain.",
                 )}
               </p>
             </div>
@@ -248,10 +280,24 @@ export function Diagnostics() {
               {l("重置学习", "Reset learning")}
             </Button>
           </div>
-          <InfoNote icon="undo">
+          <div className="danger-action">
+            <div>
+              <strong>{l("暂停学习并恢复默认工作方式", "Pause learning and restore defaults")}</strong>
+              <p className="sub">
+                {l(
+                  "一键完成：暂停自动学习，并把 Agent 的工作方式文件恢复到最初的版本（使用最早快照，检测手动修改）。需要两次确认。",
+                  "One click does both: pauses automatic learning and restores the agent work files to their earliest version (earliest snapshot, manual edits detected). Requires two confirmations.",
+                )}
+              </p>
+            </div>
+            <Button variant="danger" icon="shield" onClick={() => setPauseRestore(true)} disabled={busy}>
+              {l("暂停学习并恢复", "Pause & restore")}
+            </Button>
+          </div>
+          <InfoNote icon="shield">
             {l(
-              "想把 harness 本身恢复到最初状态，请到宿主页使用“恢复原始 harness”；它会使用最早的快照并检测手动修改。",
-              "To restore the harness itself, use Restore original harness on Hosts; it uses the earliest snapshot and checks for manual edits.",
+              "三者区别：安全模式只停自动行为；重置学习只删数据；“暂停学习并恢复默认工作方式”一键同时暂停学习并把工作方式文件恢复到最初版本。",
+              "Differences: safety mode only stops automatic behavior; reset learning only deletes data; Pause learning and restore defaults does both — pauses learning and restores the work files to their earliest version in one step.",
             )}
           </InfoNote>
         </div>
@@ -299,10 +345,45 @@ export function Diagnostics() {
           <p>{l("此操作不可恢复；Key、设置与会话记录保留。", "This cannot be undone. Keys, settings, and session records are kept.")}</p>
           <p className="sub">
             {l(
-              "如果你还想让 harness 回到最初状态，请在宿主页执行“恢复原始 harness”。",
-              "If you also want the harness restored, use Restore original harness on Hosts.",
+              "若还想把已应用的工作方式文件恢复原状，请使用本页的“暂停学习并恢复默认工作方式”。",
+              "To also restore applied work files, use Pause learning and restore defaults on this page.",
             )}
           </p>
+        </ConfirmDialog>
+      ) : null}
+
+      {pauseRestore ? (
+        <ConfirmDialog
+          title={l("暂停学习并恢复默认工作方式？", "Pause learning and restore default files?")}
+          confirmLabel={restoreAck ? l("确认暂停并恢复", "Confirm pause and restore") : l("请先勾选确认", "Check the box first")}
+          onConfirm={() => {
+            // Double confirmation: the action runs only after the acknowledgment is ticked.
+            if (!restoreAck) {
+              app.toast("warn", "请先勾选确认此操作", "Acknowledge the checkbox to continue");
+              return;
+            }
+            void runPauseAndRestore();
+          }}
+          onClose={() => {
+            setPauseRestore(false);
+            setRestoreAck(false);
+          }}
+          danger
+          busy={busy}
+        >
+          <p>
+            {l(
+              "这会：1) 暂停自动学习（可在首页或本页恢复）；2) 把 Agent 的工作方式文件恢复到最初的版本。不会删除 Key、设置或历史。",
+              "This will: 1) pause automatic learning (resumable on Home or here); 2) restore the agent work files to their earliest version. Keys, settings, and history are kept.",
+            )}
+          </p>
+          <label className="row small">
+            <input type="checkbox" checked={restoreAck} onChange={(event) => setRestoreAck(event.target.checked)} />
+            {l(
+              "我确认要同时暂停学习并把工作方式文件恢复到最初版本（第二次确认）。",
+              "I confirm pausing learning AND restoring the work files to the earliest version (second confirmation).",
+            )}
+          </label>
         </ConfirmDialog>
       ) : null}
     </>

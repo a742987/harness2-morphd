@@ -32,8 +32,12 @@ export function Privacy() {
   const settings = app.settings;
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
-  const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
+  const [preview, setPreview] = useState<{ payload: Record<string, unknown>; redactions: unknown[] } | null>(null);
   const [previewSession, setPreviewSession] = useState<SessionRecord | null>(null);
+  const [bundle, setBundle] = useState<{ name: string; data: Record<string, unknown> } | null>(null);
+  const [bundleConflicts, setBundleConflicts] = useState<Record<string, unknown>[]>([]);
+  const [bundleOpen, setBundleOpen] = useState(false);
+  const bundleInput = useRef<HTMLInputElement>(null);
   const [deleteScope, setDeleteScope] = useState<"session" | "project" | "all" | null>(null);
   const [deleteSession, setDeleteSession] = useState("");
   const [deleteProject, setDeleteProject] = useState("");
@@ -71,9 +75,74 @@ export function Privacy() {
     setBusy(true);
     setError(null);
     try {
-      const payload = await api.preview(session.id);
-      setPreview(payload);
+      // Contract (wave 2): POST /api/privacy/preview -> {payload, redactions}.
+      const result = await api.preview(session.id);
+      setPreview({ payload: result.payload || {}, redactions: result.redactions || [] });
       setPreviewSession(session);
+    } catch (caught) {
+      setError(caught);
+      app.handleError(caught);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Contract (wave 2): POST /api/privacy/import {bundle, confirm?} validates, migrates,
+  // and returns a conflict summary; conflicts require an explicit confirm:true second call.
+  const chooseBundle = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 10_000_000) {
+      app.toast("warn", "导出包过大（上限 10 MB）", "Bundle too large (10 MB limit)");
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await file.text());
+    } catch {
+      app.toast("warn", "无法解析这个 JSON 文件", "Could not parse this JSON file");
+      return;
+    }
+    const record = (parsed || {}) as Record<string, unknown>;
+    const data = record.bundle && typeof record.bundle === "object" ? (record.bundle as Record<string, unknown>) : record;
+    setBundle({ name: file.name, data });
+    setBundleConflicts([]);
+    setBundleOpen(true);
+    setBusy(true);
+    try {
+      const result = await api.importBundle(data, false);
+      const conflicts = result.conflicts || [];
+      if (result.ok && conflicts.length === 0) {
+        setBundleOpen(false);
+        setBundle(null);
+        await app.refreshData();
+        app.toast("ok", "数据包已导入", "Data bundle imported");
+        return;
+      }
+      setBundleConflicts(conflicts);
+    } catch (caught) {
+      setBundleOpen(false);
+      setBundle(null);
+      setError(caught);
+      app.handleError(caught);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmBundle = async () => {
+    if (!bundle) return;
+    setBusy(true);
+    try {
+      const result = await api.importBundle(bundle.data, true);
+      setBundleOpen(false);
+      setBundle(null);
+      setBundleConflicts([]);
+      await app.refreshData();
+      app.toast(
+        "ok",
+        result.ok ? "数据包已导入（冲突项按你的确认处理）" : "导入未完成",
+        result.ok ? "Bundle imported (conflicts handled as confirmed)" : "Import did not complete",
+      );
     } catch (caught) {
       setError(caught);
       app.handleError(caught);
@@ -184,6 +253,7 @@ export function Privacy() {
     setBusy(true);
     setError(null);
     try {
+      // Contract (wave 2): {ok, removed:{kind:count}}.
       const result = await api.deleteData({
         scope: deleteScope,
         session_id: deleteScope === "session" ? deleteSession : undefined,
@@ -191,7 +261,12 @@ export function Privacy() {
       });
       await app.refreshData();
       setDeleteScope(null);
-      app.toast("ok", "本地数据已删除，无法恢复", `Local data deleted: ${JSON.stringify(result)}`);
+      const removed = Object.entries(result.removed || {}).map(([kind, count]) => `${kind}:${count}`).join(" · ");
+      app.toast(
+        "ok",
+        removed ? `本地数据已删除（${removed}），无法恢复` : "本地数据已删除，无法恢复",
+        removed ? `Local data deleted (${removed}); irreversible` : "Local data deleted; irreversible",
+      );
     } catch (caught) {
       setError(caught);
       app.handleError(caught);
@@ -436,6 +511,21 @@ export function Privacy() {
                 void chooseImport(file);
               }}
             />
+            <Button variant="ghost" icon="download" onClick={() => bundleInput.current?.click()}>
+              {l("导入数据包（冲突确认）", "Import data bundle (confirm conflicts)")}
+            </Button>
+            <input
+              ref={bundleInput}
+              type="file"
+              accept="application/json,.json"
+              className="sr-only"
+              aria-label={l("选择导出的数据包", "Choose an exported data bundle")}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                void chooseBundle(file);
+              }}
+            />
           </div>
           <p className="sub">
             {l(
@@ -552,6 +642,68 @@ export function Privacy() {
         </Modal>
       ) : null}
 
+      {bundleOpen && bundle ? (
+        <Modal
+          title={l("导入数据包", "Import data bundle")}
+          subtitle={`${bundle.name} · ${bundleConflicts.length} ${l("项冲突", "conflicts")}`}
+          onClose={() => {
+            setBundleOpen(false);
+            setBundle(null);
+            setBundleConflicts([]);
+          }}
+          wide
+          footer={
+            <>
+              <Button
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  setBundleOpen(false);
+                  setBundle(null);
+                  setBundleConflicts([]);
+                }}
+              >
+                {l("取消（不写入）", "Cancel (no writes)")}
+              </Button>
+              <Button variant="danger" onClick={() => void confirmBundle()} loading={busy} icon="check">
+                {bundleConflicts.length
+                  ? l(`确认覆盖 ${bundleConflicts.length} 项`, `Confirm overwriting ${bundleConflicts.length} items`)
+                  : l("确认导入", "Confirm import")}
+              </Button>
+            </>
+          }
+        >
+          <p className="sub">
+            {l(
+              "导入前服务端会按 schema 校验并迁移数据；与本地数据冲突的条目列在下方，确认后才写入。取消不会产生任何修改。",
+              "The engine validates and migrates the bundle against the schema first; items conflicting with local data are listed below and are only written after you confirm. Cancelling writes nothing.",
+            )}
+          </p>
+          {bundleConflicts.length === 0 ? (
+            <p>{l("没有检测到冲突；确认后立即导入。", "No conflicts detected; import runs immediately on confirm.")}</p>
+          ) : (
+            <div className="list">
+              {bundleConflicts.map((conflict, index) => (
+                <div className="list-item" key={index}>
+                  <div className="list-main">
+                    <span className="list-title mono wrap-anywhere">
+                      {String((conflict as { path?: string }).path || (conflict as { id?: string }).id || `#${index + 1}`)}
+                    </span>
+                    <span className="sub mono wrap-anywhere">{JSON.stringify(conflict).slice(0, 400)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <InfoNote tone="warn" icon="shield">
+            {l(
+              "覆盖导入不可撤销；建议先在上方“生成 JSON 导出”保存当前数据。",
+              "Overwrite import cannot be undone; export the current data first using Create JSON export above.",
+            )}
+          </InfoNote>
+        </Modal>
+      ) : null}
+
       {preview && previewSession ? (
         <Modal
           title={l("发送预览（脱敏）", "Send preview (redacted)")}
@@ -567,21 +719,21 @@ export function Privacy() {
           <div className="grid-3">
             <div className="fact">
               <strong>{l("文件", "Files")}</strong>
-              {Object.keys((preview.files as Record<string, unknown>) || {}).length}
+              {Object.keys((preview.payload.files as Record<string, unknown>) || {}).length}
             </div>
             <div className="fact">
               <strong>{l("预计 tokens", "Estimated tokens")}</strong>
-              {String((preview.estimated_tokens as number) || "—")}
+              {String((preview.payload.estimated_tokens as number) || "—")}
             </div>
             <div className="fact">
               <strong>{l("排除项", "Excluded")}</strong>
-              {((preview.excluded as string[]) || []).length}
+              {((preview.payload.excluded as string[]) || []).length}
             </div>
           </div>
           <div className="stack-sm">
             <strong>{l("用户消息", "User turns")}</strong>
             <div className="list">
-              {((preview.user_turns as { text: string; corrective: boolean }[]) || []).map((turn, index) => (
+              {((preview.payload.user_turns as { text: string; corrective: boolean }[]) || []).map((turn, index) => (
                 <div className="list-item" key={index}>
                   <div className="list-main">
                     <span className="list-title">U{index + 1}{turn.corrective ? ` · ${l("纠正", "correction")}` : ""}</span>
@@ -594,23 +746,29 @@ export function Privacy() {
           <div className="stack-sm">
             <strong>{l("将会发送的文件", "Files that would be sent")}</strong>
             <ul className="step-list">
-              {Object.keys((preview.files as Record<string, unknown>) || {}).map((name) => (
+              {Object.keys((preview.payload.files as Record<string, unknown>) || {}).map((name) => (
                 <li key={name}><span>•</span><span className="mono small">{name}</span></li>
               ))}
             </ul>
           </div>
           <div className="stack-sm">
             <strong>{l("脱敏", "Redactions")}</strong>
-            <p className="sub">
-              {l("文本标签", "Text labels")}:{" "}
-              {JSON.stringify((preview.redactions as { text?: string[] })?.text || [])}
-            </p>
-            <p className="sub">
-              {l("文件级脱敏", "File redactions")}:{" "}
-              {JSON.stringify((preview.redactions as { files?: unknown[] })?.files || [])}
-            </p>
+            {preview.redactions.length === 0 ? (
+              <p className="sub">{l("本次预览没有触发任何脱敏。", "This preview triggered no redactions.")}</p>
+            ) : (
+              <ul className="step-list">
+                {preview.redactions.map((item, index) => (
+                  <li key={index}>
+                    <span>•</span>
+                    <span className="mono small wrap-anywhere">
+                      {typeof item === "string" ? item : JSON.stringify(item)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
-          {preview.truncated ? <InfoNote tone="warn" icon="alert">{l("预览已截断；实际请求也会显式标注截断。", "The preview was truncated and the actual request is marked as truncated too.")}</InfoNote> : null}
+          {preview.payload.truncated ? <InfoNote tone="warn" icon="alert">{l("预览已截断；实际请求也会显式标注截断。", "The preview was truncated and the actual request is marked as truncated too.")}</InfoNote> : null}
         </Modal>
       ) : null}
 

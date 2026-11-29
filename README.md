@@ -9,14 +9,17 @@ harness2-morphd 是一个**本地优先、宿主内运行**的 Agent harness 自
 
 **平台范围：仅 Windows 10 / 11 x64。** 仓库不再提供 macOS / Linux 平台包、安装器或运行时支持。
 
-- **PRD**：[`PRD-v0.5.md`](PRD-v0.5.md)（产品定义；Windows-only 范围以本 README 为准）
+- **PRD**：[`PRD-v0.6.md`](PRD-v0.6.md)（面向 AI 开发者的产品定义；实现契约见 [`docs/implementation-contract.md`](docs/implementation-contract.md)；旧版 v0.5 归档于 `docs/archive/`）
 - **License**：Apache-2.0。上游 Harness² 保持原样，不修改、不 fork。
-- **形态**：宿主 wrapper/hook + 本地 Web UI；NPM 与 Electron 双包共用同一引擎与 UI。
+- **形态**：宿主 wrapper/hook + 本地 Web UI；`npx` 一条命令为主入口，免安装便携 exe 为辅，共用同一引擎与 UI。
 - **不常驻**：没有 daemon、cron、systemd、launchd、开机自启或独立后台队列。
 
-> **交付状态**：Windows 源码、测试、Windows 引擎打包、npm 包和 Electron NSIS/portable
-> 安装器均已就绪。发布 CI 已接入可选 Authenticode 签名；未配置证书时产物保持**未签名**，
-> 安装时可能出现 SmartScreen 提示。真实宿主生命周期和真实模型调用仍需在目标机器上验收，
+> **交付状态（v0.6）**：Windows 源码、测试、Windows 引擎打包与 npm 包均已就绪。分发以
+> **`npx` 为主入口**（`@harness2-morphd/cli`）；必交付桌面形态为免安装便携版
+> **`harness2-morphd-portable.exe`**，NSIS 安装版 `harness2-morphd-setup.exe` 降为可选。
+> 发布 CI 已接入可选 Authenticode 签名；未配置证书时产物保持**未签名**，
+> 安装时可能出现 SmartScreen 提示。真实宿主生命周期、真实模型调用与便携版真机验收
+> （任意目录/U 盘运行、exe 同目录数据、删除即卸载）仍需在目标机器上完成，
 > 未验证项在 [`docs/verification.md`](docs/verification.md) 中标注 `n/a`/beta。
 
 ---
@@ -28,7 +31,7 @@ harness2-morphd 是一个**本地优先、宿主内运行**的 Agent harness 自
 | 操作系统 | Windows 10 或 Windows 11，x64 |
 | Node（NPM 安装器） | `>=20` |
 | Python（仅源码开发/构建） | 3.12 / 3.13 |
-| 桌面安装器 | Windows x64，NSIS 安装版或 portable `.exe`，无需管理员权限 |
+| 桌面形态 | Windows x64，免安装便携版 `harness2-morphd-portable.exe`（必交付）；NSIS `harness2-morphd-setup.exe` 可选；无需管理员权限，可放任意目录（含 U 盘）运行 |
 | 不支持 | Windows ARM64、Windows 7/8、macOS、Linux、WSL 内运行产品 |
 
 消费级路径（`setup`/`serve`/`host`/BYOK 分析）不需要安装 Harness²；只有高级严格评测
@@ -45,7 +48,7 @@ CLI（`run`/`evaluate`/`promote`）需要 pinned 上游或 `MORPHD_HARNESS2_SRC`
 | 自动应用 | 关 |
 | 通知 | 应用内；系统通知关；静默时段 22:00–08:00 |
 | 每周主动建议 | 最多 2 条；其余进入待看 |
-| 数据保留 | 30 天；遥测关 |
+| 数据保留 | 30 天；遥测关（遥测为预留开关：本版本未实现任何外发遥测，开启亦无上报，见 ADR-0011） |
 | 视觉 | 仅 `#76B900` + `#FFFFFF` + `#000000`；无灰/渐变/半透明；圆角 4/6/8/10px |
 
 ---
@@ -60,10 +63,22 @@ npx @harness2-morphd/cli@latest doctor
 npx @harness2-morphd/cli@latest uninstall
 ```
 
-`setup` 完成宿主检测/适配，并打开三步引导 UI（宿主、模型/BYOK、预算与隐私）。
-完成引导后临时安装器 UI 自动关闭；安装器不会常驻。找不到宿主时仍会打开 UI，供你手动选择文件夹。平台引擎通过
-`@harness2-morphd/win32-x64` 经 `optionalDependencies` 分发，不使用任意 `postinstall`，
-不从任意 URL 下载可执行文件。
+`setup` 完成宿主检测后，**写入宿主配置前会先请求确认**（交互 y/N；非交互加 `--yes`；没有终端时打开
+引导界面确认；确认内容包含将备份/修改哪些文件与如何撤销），随后打开三步引导 UI（宿主、模型/BYOK、
+预算与隐私）。完成引导后临时安装器 UI 自动关闭；安装器不会常驻。找不到宿主时仍会打开 UI，供你手动
+选择文件夹。平台引擎通过 `@harness2-morphd/win32-x64` 经 `optionalDependencies` 分发，不使用任意
+`postinstall`，不从任意 URL 下载可执行文件——因此**支持离线安装与内网镜像**：
+
+```powershell
+# 离线：分发官方 tarball（CLI + 平台包）后本机安装，全程不访问 registry
+npm install -g harness2-morphd-cli-<版本>.tgz
+npm install -g harness2-morphd-win32-x64-<版本>.tgz
+
+# 内网镜像：指向企业 registry 即可
+npm install --registry=https://mirror.internal.example.com @harness2-morphd/cli
+```
+
+详见 [docs/help.md](docs/help.md) 的“离线安装 / 内网镜像”。
 
 ### Electron（Windows 10/11 x64）
 
@@ -81,8 +96,13 @@ npm --prefix consumer/electron start -- --host dsh --launch-host
 npm run release
 ```
 
-产物位于 `release/electron/`，包含 NSIS 安装版与 portable `.exe`。打包前会把 Windows
-引擎复制到 `consumer/electron/resources/engine/morphd-engine.exe`，应用不会在运行时下载引擎。
+产物位于 `release/electron/`：**便携版 `harness2-morphd-portable.exe`（必交付）**与可选 NSIS 安装版
+`harness2-morphd-setup.exe`（`-PortableOnly` 可跳过 NSIS；`verify_release` 强制检查便携版存在）。
+打包前会把 Windows 引擎复制到 `consumer/electron/resources/engine/morphd-engine.exe`，应用不会在运行
+时下载引擎。便携版免安装、无管理员权限、可放任意目录（含 U 盘）运行；数据目录默认
+`%USERPROFILE%\.morphd`，可用 `MORPHD_HOME` 或启动参数 `--data-dir <路径>` / `--portable`（exe 同目录
+`morphd-data`）指定；删除 exe 与数据目录即卸载（宿主注册仍用 `uninstall` 按清单恢复）。详见
+[docs/help.md](docs/help.md) 的“便携版使用”。
 
 ### 从源码运行（开发/自托管）
 
@@ -166,7 +186,7 @@ bypass 沙箱，应标记 beta/不支持，而不是降低安全标准。
 ## 仓库结构
 
 ```
-PRD-v0.5.md
+PRD-v0.6.md
 morphd/                    # Python 引擎 + consumer/
   consumer/                # 设置、BYOK、凭据库、宿主发现、队列、候选、API、托盘
   consumer/webui/          # 构建后的离线 Web UI 资源
@@ -202,7 +222,7 @@ npm --prefix consumer/electron install --ignore-scripts
 
 # 全量校验
 npm test                       # ruff + pytest + web + CLI + tray + Electron 安全测试
-npm run web:visual             # Playwright/Edge 视觉 + axe + 键盘矩阵（35 扫描）
+npm run web:visual             # Playwright/Edge 视觉 + axe + 键盘矩阵（47 扫描）
 npm run verify:vendor          # vendor SHA256 校验
 
 # Web UI
@@ -223,7 +243,8 @@ npm run release
 100 会话幂等入队、隐身零捕获、候选应用/撤销、API 鉴权/CSRF/CSP、手动分析成本预览与重置学习。
 
 真实 CLI/模型、签名与安装器真机验收情况见
-[`docs/verification.md`](docs/verification.md) 与 PRD 附录 C.7 的 `n/a` 规则。
+[`docs/verification.md`](docs/verification.md) 与实现契约
+[`docs/implementation-contract.md`](docs/implementation-contract.md) C.7 的 `n/a` 规则。
 
 ---
 
@@ -255,6 +276,13 @@ Claude `SessionEnd` hook。没有原生 hook 时，会话结束分析在下次�
 - NPM 托盘 helper 依赖可选 `pystray`/`Pillow`；缺失时明确降级为浏览器 UI。
 - 自动更新未实现；升级通过重新安装 npm 包或下载新版安装器完成。
 - 企业严格模式的容器/egress 验证需要外部容器环境；消费级依赖宿主原生沙箱。
+- **便携版真机验收（v0.6 新增硬要求，待补）**：从任意目录/可移动磁盘运行、exe 同目录数据
+  （`--data-dir`/`--portable`/`MORPHD_HOME`）、删除即卸载零残留，均已在代码中实现，但本机没有干净
+  VM/GUI 自动化，`docs/verification.md` 以 `n/a`（含负责人、补验计划）登记，不冒充已验证。
+- **可选遥测为预留开关**：本版本未实现任何外发遥测，`privacy.telemetry` 开启是无副作用的 no-op
+  （默认关；见 ADR-0011）。
+- Anthropic/Gemini 线路格式、JSON 补丁模式、fallback 降级、内容拒绝不绕过与 `max_attempts` 重试计费已实现，
+  并由 `tests/test_prd06_byok.py` 的本地 fake provider 覆盖；真实服务商凭据调用仍列为 `n/a`。
 
 ---
 

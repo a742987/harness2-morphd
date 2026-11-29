@@ -234,7 +234,12 @@ class ConsumerService:
         return self.providers.delete_all()
 
     def provider_test(self, provider_id: str | None, payload: dict | None = None) -> dict:
-        return self.providers.test(provider_id, payload, (payload or {}).get("api_key"))
+        # C.4.3: the contract names the request field ``temporary_key``; ``api_key`` is
+        # accepted as the legacy spelling. A client following the contract must never
+        # silently get a test of the stored key instead.
+        payload = payload or {}
+        temp_key = payload.get("temporary_key") or payload.get("api_key")
+        return self.providers.test(provider_id, payload, temp_key)
 
     def vault_unlock(self, passphrase: str) -> dict:
         self.keyvault.unlock_vault(passphrase)
@@ -254,10 +259,16 @@ class ConsumerService:
     def hosts_adapt(self, payload: dict, *, confirm: bool = False) -> dict:
         if not confirm:
             raise ConsumerError("INVALID_REQUEST", "适配宿主前需要确认。", "核对将备份和写入的路径后重试。")
-        if payload.get("manual"):
+        # C.4.3: the contract's request shape is ``{candidate, manual_dir?}``; the UI's
+        # richer manual/install_path spelling is a superset. ``manual_dir`` is accepted as
+        # an alias so a contract-shaped request never silently falls through to the
+        # auto-discovery candidate path.
+        manual_dir = str(payload.get("manual_dir") or "").strip()
+        install_path = str(payload.get("install_path") or "").strip() or manual_dir
+        if install_path and (payload.get("manual") or manual_dir or not payload.get("candidate")):
             candidate = self.hosts.validate_manual(
                 str(payload.get("kind")),
-                install_path=str(payload.get("install_path") or ""),
+                install_path=install_path,
                 config_path=payload.get("config_path"),
                 project_root=payload.get("project_root"),
             )
@@ -323,10 +334,12 @@ class ConsumerService:
 
     # --- sessions / jobs ------------------------------------------------------
     def sessions_list(self, *, limit: int = 100, project_id: str | None = None) -> list[dict]:
-        records = self.store.list_records("sessions", limit=limit)
+        records = self.store.list_records("sessions")
         if project_id:
             records = [r for r in records if r.get("project_id") == project_id]
-        return [self.public_session(record) for record in records]
+        # Deterministic newest-first order; mtime ties otherwise shuffle same-second records.
+        records.sort(key=lambda r: (str(r.get("ended_at") or ""), str(r.get("id") or "")), reverse=True)
+        return [self.public_session(record) for record in records[: max(0, int(limit))]]
 
     def session_get(self, session_id: str) -> dict:
         record = self.store.read_record("sessions", session_id)
@@ -430,6 +443,7 @@ class ConsumerService:
         records = self.store.list_records("jobs")
         if state:
             records = [r for r in records if r.get("state") == state]
+        records.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or "")), reverse=True)
         return [self.public_job(record) for record in records]
 
     @staticmethod
@@ -442,6 +456,7 @@ class ConsumerService:
             "project_id": record.get("project_id"),
             "state": record.get("state"),
             "created_at": record.get("created_at"),
+            "session_end_at": record.get("session_end_at"),
             "updated_at": record.get("updated_at"),
             "attempts": record.get("attempts"),
             "budget": record.get("budget"),
@@ -569,18 +584,10 @@ class ConsumerService:
         events_path = payload.get("events_path")
         workspace = payload.get("workspace") or payload.get("project_root") or Path.cwd()
         if events_path:
-            context = ingest(
-                host=host,
-                events_path=Path(str(events_path)),
-                workspace=Path(str(workspace)),
-                project_root=Path(str(payload.get("project_root") or workspace)),
-                end_reason=payload.get("end_reason"),
-                user_turns=payload.get("user_turns"),
-            )
-            if payload.get("session_id"):
-                context.session_id = str(payload["session_id"])
-        else:
-            context = context_from_payload({**payload, "host": host, "workspace": str(workspace)})
+            # FR-C2 (C4): the hook HTTP path stays under the p95 enqueue budget. The
+            # worker performs the transcript parse/redaction at triage time.
+            return self.jobs.session_end_fast(host, {**payload, "workspace": str(workspace)})
+        context = context_from_payload({**payload, "host": host, "workspace": str(workspace)})
         result = self.jobs.handle_session_end(
             context,
             source_workspace=Path(str(payload.get("source_workspace") or workspace)),
@@ -588,7 +595,9 @@ class ConsumerService:
         )
         return result
 
-    def ingest_latest_for_host(self, kind: str, *, end_reason: str = "completed") -> dict | None:
+    def ingest_latest_for_host(
+        self, kind: str, *, end_reason: str = "completed", exit_code: int | None = None
+    ) -> dict | None:
         record = self.hosts.record_for(kind) or {}
         project_root = Path(str(record.get("project_root") or "")).expanduser()
         path = _latest_session_file(kind, record, project_root=project_root)
@@ -608,6 +617,9 @@ class ConsumerService:
                 return None
         except (OSError, ValueError):
             pass
+        from .session_import import crash_from_exit
+
+        crash = crash_from_exit(exit_code)
         try:
             context = ingest(
                 host=kind,
@@ -619,8 +631,17 @@ class ConsumerService:
         except Exception as exc:
             self.store.append_log("host_exit_ingest_failed", host=kind, path=str(path), error=str(exc))
             return None
+        if crash:
+            # signals.crash (interface contract): wrapper-observed abnormal exit.
+            context.signals = {**(context.signals or {}), "crash": True}
         existing = self.store.read_record("sessions", context.session_id)
         if isinstance(existing, dict) and existing.get("status") not in ("failed", None):
+            if crash and not (existing.get("signals") or {}).get("crash"):
+                # The adapter (e.g. the Claude SessionEnd hook) recorded the session
+                # before the process exit code was known: upgrade only the crash signal,
+                # never downgrade or rewrite the rest of the record.
+                existing["signals"] = {**(existing.get("signals") or {}), "crash": True}
+                self.store.write_record("sessions", context.session_id, existing)
             return {"captured": True, "deduplicated": True, "session_id": context.session_id}
         return self.jobs.handle_session_end(context)
 

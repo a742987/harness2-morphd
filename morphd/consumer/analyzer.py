@@ -7,7 +7,7 @@ import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .. import contract, sanitize
+from .. import contract
 from .. import store as engine_store
 from . import APP_VERSION
 from .attention import AttentionManager
@@ -17,7 +17,7 @@ from .errors import ConsumerError
 from .hosts import HostManager
 from .policy import APPETITES, candidate_confidence, check_candidate, risk_statement
 from .privacy import preview_payload
-from .proposer import BYOKProposer
+from .proposer import HARVEST_TREE_LIMIT, BYOKProposer
 from .providers import ProvidersManager, estimate_analysis_usd
 from .settings import (
     ProjectManager,
@@ -25,7 +25,7 @@ from .settings import (
     effective_settings,
 )
 from .store import ConsumerStore
-from .util import copy_context, excluded, new_id, read_tree
+from .util import copy_context, new_id, read_tree
 
 
 def _now() -> str:
@@ -130,6 +130,9 @@ class Analyzer:
             return {"decision": "noop", "reason": "disabled"}
         if project and not project.get("enabled", True) and not manual:
             return {"decision": "noop", "reason": "project_disabled"}
+        if project and project.get("never_learn"):
+            # C.4.4 project opt-out: never learn from this project, manual request included.
+            return {"decision": "noop", "reason": "never_learn"}
         if project and project.get("sensitive") and not manual:
             return {"decision": "noop", "reason": "sensitive_project"}
         if settings.get("trust_level") == "observer" and not manual:
@@ -140,15 +143,18 @@ class Analyzer:
         turns = session.get("user_turns") or []
         if not turns:
             return {"decision": "noop", "reason": "no_user_instruction"}
+        # C.4.4 triage signal list: "企业严格模式" always analyzes (never a smooth-session
+        # noop); it cannot override pause/disabled/sensitive/unsupported user boundaries.
+        strict = bool(settings.get("enterprise", {}).get("strict"))
         depth = settings.get("analysis", {}).get("depth", "adaptive")
-        if depth == "light" and not manual:
+        if depth == "light" and not manual and not strict:
             return {"decision": "noop", "reason": "light_depth"}
         corrections = int(signals.get("corrections", 0) or 0)
         loops = int(signals.get("tool_loops", 0) or 0)
         achieved = signals.get("achieved")
         delivered = signals.get("delivered")
         failures = signals.get("failures") or []
-        if depth != "full" and not manual:
+        if depth != "full" and not manual and not strict:
             # A smooth session is a noop only when the runtime explicitly reported success.
             # An unknown/absent completion signal (achieved is None) is a signal, per C.4.4.
             if (
@@ -179,40 +185,35 @@ class Analyzer:
         source = Path(str(session.get("source_workspace") or ""))
         globs = list(effective.get("privacy", {}).get("excluded_globs", []) or [])
         globs.extend(project.get("excluded_globs", []) or [])
+        workspace_manifest: dict | None = None
         if not workspace.is_dir() or not any(workspace.iterdir()):
             if source.is_dir():
                 workspace.parent.mkdir(parents=True, exist_ok=True)
-                copy_context(source, workspace, globs=globs)
+                # C.3.6: keep the sanitise/skip manifest — it is the audit trail that backs
+                # SessionRecord.redaction instead of a hardcoded "removed_files": 0.
+                workspace_manifest = copy_context(source, workspace, globs=globs)
             else:
                 return {"state": "noop", "reason": "no_workspace", "cost_usd": 0.0}
         if should_stop and should_stop():
             return {"state": "paused", "reason": "host_exit", "cost_usd": 0.0}
-        self._checkpoint(job, stage="task")
+        redaction_summary = self._record_redaction_manifest(job, session, workspace_manifest)
+        self._checkpoint(job, stage="task", **({"redaction": redaction_summary} if redaction_summary else {}))
         _contract_from_session(self.store, job, session, workspace)
         host = str(session.get("host"))
         project_root = str(session.get("project") or workspace)
+        # The full allowed surface stays local (base hash, apply target); excluded files
+        # never make a candidate look stale.
         actual_tree = self.hosts.read_harness_tree(host, project_root=project_root, include_base=False)
-        # Only the visible subset is sent to the proposer; the full allowed surface is kept
-        # for the base hash and for applying the candidate, so excluded files never make a
-        # candidate look stale.
-        seed_tree = {}
-        for rel, text in actual_tree.items():
-            if excluded(rel, globs):
-                continue
-            _cleaned, labels = sanitize.redact_text(text)
-            if labels:
-                # Do not send a secret-bearing harness file at all: a redacted placeholder
-                # could be written back as if it were real content.
-                self.store.append_log("proposal_context_secret_file_skipped", rel=rel)
-                continue
-            seed_tree[rel] = text
-        instruction = {"dsh": "AGENTS.md", "claude-code": "CLAUDE.md", "codex": "AGENTS.md"}[host]
-        if instruction not in seed_tree:
-            base = self.hosts.read_harness_tree(host, project_root=project_root, include_base=True)
-            if instruction in base:
-                _cleaned, labels = sanitize.redact_text(base[instruction])
-                if not labels:
-                    seed_tree[instruction] = base[instruction]
+        # FR-C9 preview == send: the proposal seed is exactly the file set the preview
+        # shows, produced by the same code path (privacy.sendable_harness_files via
+        # preview_payload) — excluded globs, secret-named files and secret-bearing files
+        # are skipped identically, and the base-instruction fallback is visible up front.
+        preview = preview_payload(self.store, session, effective)
+        seed_tree: dict[str, str] = dict(preview.get("files") or {})
+        for entry in (preview.get("redactions") or {}).get("files") or []:
+            # Secret-bearing harness files are dropped from the request (a redacted
+            # placeholder could be written back as if it were real content).
+            self.store.append_log("proposal_context_secret_file_skipped", rel=entry.get("path"))
         job_dir = Path(job["dir"])
         seed_dir = job_dir / "seed"
         if seed_dir.exists():
@@ -222,11 +223,15 @@ class Analyzer:
             target = seed_dir / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             engine_store.atomic_write_text(target, text)
-        preview = preview_payload(self.store, session, effective)
         engine_store.atomic_write_json(job_dir / "preview.json", preview)
         if effective.get("budget", {}).get("confirm_before_analysis") and not manual:
             return {"state": "needs_confirm", "reason": "confirm_before_analysis", "preview": preview, "cost_usd": 0.0}
-        clients = self.providers.clients_for_role(effective, "proposer")
+        # PRD §9 role wiring: the compose/edit stage resolves the "composer" role; an unset
+        # composer falls back to the proposer reference inside clients_for_role, so the
+        # default path is unchanged while a chosen composer model now takes effect (and the
+        # recursion gate is enforced for it). The judge role stays deterministic on the
+        # consumer path: trial keep/revert scoring is the C.4.4 rule table, not an LLM.
+        clients = self.providers.clients_for_role(effective, "composer")
         provider = clients[0].provider
         context_chars = sum(len(text) for text in seed_tree.values()) + sum(
             len(str(turn.get("text", ""))) for turn in session.get("user_turns", [])
@@ -332,6 +337,13 @@ class Analyzer:
             max_rounds=8,
             should_stop=should_stop,
         )
+        # FR-C9 delete-no-residue: tag proposal-cache entries with their origin so
+        # delete_scope/retention_sweep can purge them with the session.
+        proposer.cache_context = {
+            "session_id": str(session.get("id") or ""),
+            "job_id": str(job.get("id") or ""),
+            "project_id": str(session.get("project_id") or ""),
+        }
         mission = self._mission(session, effective, project)
         stopped = False
         try:
@@ -372,7 +384,11 @@ class Analyzer:
                 "summary": result.get("summary", ""),
             }
         seed_hashes = {rel: engine_store.sha256_text(text) for rel, text in seed_tree.items()}
-        result_tree = result.get("tree") or read_tree(Path(result["workspace"]))
+        # Byte-faithful harvest (matches proposer HARVEST_TREE_LIMIT): the old 256KB
+        # default truncation made untouched big files look "changed".
+        result_tree = result.get("tree") or read_tree(
+            Path(result["workspace"]), limit_bytes=HARVEST_TREE_LIMIT
+        )
         deleted = sorted(set(seed_tree) - set(result_tree))
         if deleted:
             self.budget.release(reservation, reason="deletion_not_allowed")
@@ -457,6 +473,7 @@ class Analyzer:
             "presented": presented,
             "presentation_reason": presentation.get("reason", ""),
             "present_after": _present_after(session, effective),
+            "domain": str(project.get("domain") or "general"),
             "created_at": _now(),
             "applied_at": None,
             "reverted_at": None,
@@ -471,10 +488,22 @@ class Analyzer:
             },
             "app_version": APP_VERSION,
         }
+        # C.4.4 "Auto-apply 时间窗…窗口外排队，超 7 天过期": an auto-apply-eligible
+        # candidate created outside its window is flagged `auto_apply_deferred` instead of
+        # being silently dropped; the queue sweep (jobs/lifecycle) applies it when the
+        # window opens and expires it after 7 days.
+        auto_eligible, auto_deferred = self._auto_apply_decision(effective, check)
+        candidate["auto_apply_deferred"] = bool(auto_deferred)
         self.store.write_record("candidates", candidate_id, candidate)
         self._checkpoint(job, stage="needs_apply", candidate_id=candidate_id)
         state = "needs_apply"
-        if self._should_auto_apply(effective, check, host):
+        if auto_deferred:
+            self.store.append_log(
+                "auto_apply_deferred",
+                candidate_id=candidate_id,
+                window=str(effective.get("auto_apply_window", "any")),
+            )
+        if auto_eligible and not auto_deferred:
             # C.4.4: with no independent online baseline for this host+project we never
             # auto-apply, even when auto-apply is on; relative improvement cannot be judged
             # against only the session that just failed and produced this candidate.
@@ -501,6 +530,7 @@ class Analyzer:
             "cost_usd": candidate.get("cost_usd", 0.0),
             "presented": presented,
             "presentation_reason": presentation.get("reason", ""),
+            "auto_apply_deferred": bool(auto_deferred),
         }
 
     def preview(self, session: dict) -> dict:
@@ -537,28 +567,71 @@ class Analyzer:
             "help, leave the harness unchanged and explain why."
         )
 
-    def _should_auto_apply(self, settings: dict, check, host: str) -> bool:
+    def _auto_apply_decision(self, settings: dict, check) -> tuple[bool, bool]:
+        """Return ``(eligible, out_of_window)`` for C.4.4 auto-apply.
+
+        ``eligible`` covers the trust/appetite/kind gates; ``out_of_window`` means the
+        candidate would auto-apply right now except that the configured time window is
+        closed — the caller flags it ``auto_apply_deferred`` so the queue can apply it
+        when the window opens (queued), instead of silently dropping it.
+        """
         if not settings.get("auto_apply"):
-            return False
+            return False, False
         if settings.get("trust_level") not in ("assistant", "autopilot"):
-            return False
+            return False, False
         if settings.get("trust_level") == "assistant" and (
             settings.get("change_appetite") != "conservative" or check.kind != "instruction"
         ):
-            return False
+            return False, False
         window = settings.get("auto_apply_window", "any")
         if window == "quiet":
             quiet = settings.get("cadence", {}).get("quiet_hours")
             if not AttentionManager._in_quiet_hours(quiet, datetime.now().astimezone()):
-                return False
+                return True, True
         elif window == "custom":
             custom = [
                 settings.get("cadence", {}).get("auto_apply_window_start", "22:00"),
                 settings.get("cadence", {}).get("auto_apply_window_end", "08:00"),
             ]
             if not AttentionManager._in_quiet_hours(custom, datetime.now().astimezone()):
-                return False
-        return True
+                return True, True
+        return True, False
+
+    def _record_redaction_manifest(self, job: dict, session: dict, manifest: dict | None) -> dict:
+        """C.3.6/C.4.2: persist the workspace sanitise manifest (no hardcoded zeros)."""
+        if not manifest:
+            return {}
+        summary = {
+            "files": int(manifest.get("files", 0)),
+            "bytes": int(manifest.get("bytes", 0)),
+            "skipped": len(manifest.get("skipped") or []),
+            "redacted_files": len(manifest.get("redacted") or []),
+            "truncated": bool(manifest.get("truncated")),
+        }
+        session_id = str(session.get("id") or "")
+        if not session_id:
+            return summary
+        record = self.store.read_record("sessions", session_id)
+        if not isinstance(record, dict):
+            record = session
+        redaction = dict(record.get("redaction") or {})
+        fields = set(redaction.get("redacted_fields") or [])
+        for item in manifest.get("redacted") or []:
+            fields.update(item.get("labels") or [])
+        redaction.update(
+            {
+                # removed_files counts workspace files skipped as secret/excluded/binary
+                # by the lazy sanitised copy (previously always 0).
+                "removed_files": summary["skipped"],
+                "redacted_fields": sorted(fields),
+                "workspace_files": summary["files"],
+                "workspace_truncated": summary["truncated"],
+            }
+        )
+        record["redaction"] = redaction
+        session["redaction"] = redaction
+        self.store.write_record("sessions", session_id, record)
+        return summary
 
     def _checkpoint(self, job: dict, **fields) -> None:
         checkpoint = dict(job.get("checkpoint") or {})

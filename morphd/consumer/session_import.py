@@ -173,8 +173,23 @@ def context_from_payload(payload: dict) -> SessionContext:
         if text.strip():
             turns.append({"text": text, "corrective": corrective})
     signals = payload.get("signals") or {}
+    if not str(payload.get("session_id") or "").strip():
+        # C.4.1: without a host-provided id, derive a STABLE hash from the source
+        # coordinates so duplicate deliveries of the same session still dedupe (a
+        # time-based id would create two records and two jobs per repeat).
+        fallback = engine_store.sha256_text(
+            "\0".join(
+                [
+                    host,
+                    str(payload.get("events_path") or ""),
+                    str(payload.get("workspace") or payload.get("project_root") or ""),
+                ]
+            )
+        )[:16]
+    else:
+        fallback = str(payload.get("session_id"))
     return SessionContext(
-        session_id=str(payload.get("session_id") or engine_store.sha256_text(_now())[:16]),
+        session_id=fallback,
         host=host,
         project_root=str(Path(payload.get("project_root") or payload.get("project") or ".").resolve()),
         workspace=str(Path(payload.get("workspace") or payload.get("project_root") or ".").resolve()),
@@ -617,11 +632,15 @@ def save_session(
     source = Path(source_workspace or context.workspace)
     target = session_workspace or (store.home / "sessions" / context.session_id / "workspace")
     redaction = {"removed_files": 0, "redacted_fields": sorted(set(labels + traj_labels))}
+    # C.4.4: the trial baseline is grouped by host + project + domain, so the domain from
+    # the effective project settings is frozen onto the SessionRecord at ingest time.
+    domain = str(project.get("domain") or "general").strip() or "general"
     record = {
         "version": 1,
         "id": context.session_id,
         "host": context.host,
         "project_id": project["id"],
+        "domain": domain,
         "project": str(project_root.resolve()),
         "workspace": str(target) if include_content else "",
         "source_workspace": str(source) if include_content else "",
@@ -647,6 +666,40 @@ def save_session(
     }
     store.write_record("sessions", context.session_id, record)
     return record
+
+
+def crash_from_exit(code: object) -> bool:
+    """Map a wrapper/host exit code to ``signals.crash`` conservatively.
+
+    Mapping (documented, deliberately narrow — a crash signal triggers hard rollback
+    #6 downstream, so only clearly abnormal terminations qualify):
+      * ``None`` / ``0``            -> not a crash (still running / clean exit);
+      * negative codes              -> killed by a signal on POSIX: crash;
+      * ``130``, ``137``, ``143``   -> SIGINT / SIGKILL / SIGTERM, i.e. an operator or
+        the engine deliberately stopping the host: NOT a crash (aborted/interrupted);
+      * other ``129..255``          -> death by an unusual signal (e.g. SIGSEGV=139): crash;
+      * ``>= 0xC0000000``           -> Windows NTSTATUS exception codes (access violation
+        0xC0000005, heap corruption 0xC0000374, stack buffer overrun 0xC0000409, …): crash;
+      * every other non-zero code   -> ordinary error exit (1, 2, …): NOT a crash.
+
+    An explicit ``crash: true`` in a host payload also sets the signal; it is applied by
+    the caller (service/jobs) before this function is consulted.
+    """
+    try:
+        value = int(code)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    if value == 0:
+        return False
+    if value < 0:
+        return True
+    if value in (130, 137, 143):
+        return False
+    if 128 < value < 256:
+        return True
+    if value >= 0xC0000000:
+        return True
+    return False
 
 
 def end_reason_from_exit(code: int | None, *, stderr: str = "") -> str:

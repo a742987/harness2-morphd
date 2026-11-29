@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { api } from "../api";
+import { inboxCandidates } from "../inbox";
 import { useL, useLang } from "../i18n";
 import { useApp } from "../state";
 import type { Page } from "../types";
@@ -23,9 +24,15 @@ export function Layout({ children }: { children: ReactNode }) {
   const app = useApp();
   const l = useL();
   const lang = useLang();
-  const pending = app.candidates.filter((item) => item.state === "needs_apply").length;
   const status = app.status;
   const learning = status?.learning;
+  // Muted kinds/projects are suppressed by the engine; filter defensively so the
+  // inbox count never counts suggestions the user asked to stop seeing (FR-C13).
+  const pending = inboxCandidates(app.candidates, status?.feedback).length;
+  // Electron reports a missing tray via this flag (contract: no fake tray).
+  const noTray =
+    typeof document !== "undefined" && document.documentElement.dataset.noTray === "1";
+  const learningSwitchOff = app.settings?.enabled === false;
   const connectedHost = status?.hosts.find((host) => host.connected) || status?.hosts[0];
   const stateLabel = !status
     ? l("正在连接", "Connecting")
@@ -47,9 +54,11 @@ export function Layout({ children }: { children: ReactNode }) {
     const next = app.settings.ui.language === "zh" ? "en" : app.settings.ui.language === "en" ? "system" : "zh";
     void app.saveSettings({ ui: { ...app.settings.ui, language: next } });
   };
+  // PRD §5.7: pausing must never silently re-enable the learning switch. The old
+  // shortcut saved enabled:true first; that user-state rewrite is removed — a pause
+  // is only a pause, and the shortcut is disabled while learning is switched off.
   const pauseResume = async () => {
     if (!learning?.paused) {
-      await app.saveSettings({ enabled: true });
       try {
         await api.pause("1d");
         await app.refreshAll(true);
@@ -115,8 +124,18 @@ export function Layout({ children }: { children: ReactNode }) {
               : l("还没有适配宿主", "No host adapted yet")}
           </span>
           <div className="sidebar-actions">
-            <Button size="sm" variant="ghost" icon={learning?.paused ? "play" : "pause"} onClick={pauseResume}>
-              {learning?.paused ? l("恢复", "Resume") : l("暂停 1 天", "Pause 1d")}
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={learning?.paused ? "play" : "pause"}
+              onClick={pauseResume}
+              disabled={!learning?.paused && learningSwitchOff}
+            >
+              {learning?.paused
+                ? l("恢复", "Resume")
+                : learningSwitchOff
+                  ? l("学习已关闭", "Learning off")
+                  : l("暂停 1 天", "Pause 1d")}
             </Button>
             <IconButton
               icon="sun"
@@ -147,6 +166,20 @@ export function Layout({ children }: { children: ReactNode }) {
           </div>
         </header>
         <main className="content" id="main-content" tabIndex={-1}>
+          {noTray ? (
+            <div className="note note-warn mb-16" role="status">
+              <Icon name="shield" size={20} />
+              <div>
+                <strong>{l("运行时托盘不可用，已降级为仅界面", "System tray unavailable — UI-only mode")}</strong>
+                <p className="sub">
+                  {l(
+                    "托盘只是可选入口；暂停/恢复/关闭都在本界面完成，宿主生命周期不受影响。",
+                    "The tray is an optional entry point; pause, resume, and close all work here. The host lifecycle is unchanged.",
+                  )}
+                </p>
+              </div>
+            </div>
+          ) : null}
           {children}
         </main>
       </div>

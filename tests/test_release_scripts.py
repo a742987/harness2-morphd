@@ -40,13 +40,17 @@ def _run_ps(script: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
     return result
 
 
-def _write_release(root: Path) -> tuple[Path, Path]:
+def _write_release(root: Path, *, nsis: bool = True) -> tuple[Path, Path]:
     release = root / "release"
     electron = release / "electron"
     electron.mkdir(parents=True)
-    installer = electron / "harness2-morphd Setup 0.5.0.exe"
-    installer.write_bytes(b"MZ" + b"installer-fixture" * 32)
-    tarball = release / "harness2-morphd-cli-0.5.0.tgz"
+    # PRD v0.6: the portable exe is required; the NSIS installer is optional.
+    portable = electron / "harness2-morphd-portable.exe"
+    portable.write_bytes(b"MZ" + b"portable-fixture" * 32)
+    if nsis:
+        installer = electron / "harness2-morphd-setup.exe"
+        installer.write_bytes(b"MZ" + b"installer-fixture" * 32)
+    tarball = release / "harness2-morphd-cli-0.6.0.tgz"
     tarball.write_bytes(b"npm-tarball-fixture")
     engine = root / "dist" / "morphd-engine.exe"
     engine.parent.mkdir(parents=True)
@@ -63,7 +67,7 @@ def _generate_sbom(release: Path, output: Path) -> None:
         str(release),
         "-ArtifactsOnly",
         "-Version",
-        "0.5.0",
+        "0.6.0",
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -137,8 +141,9 @@ def test_sbom_is_deterministic_and_hashes_release_artifacts(tmp_path):
             for item in component.get("properties", [])
         )
     }
-    assert "harness2-morphd-cli-0.5.0.tgz" in artifacts
-    assert "electron/harness2-morphd Setup 0.5.0.exe" in artifacts
+    assert "harness2-morphd-cli-0.6.0.tgz" in artifacts
+    assert "electron/harness2-morphd-portable.exe" in artifacts
+    assert "electron/harness2-morphd-setup.exe" in artifacts
     for relative, component in artifacts.items():
         path = release / relative
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -155,7 +160,8 @@ def test_verify_release_accepts_explicit_unsigned_build_and_rejects_tampering(tm
     assert status["schema"] == 1
     assert status["signed"] is False
     assert {entry["path"] for entry in status["artifacts"]} == {
-        "electron/harness2-morphd Setup 0.5.0.exe",
+        "electron/harness2-morphd-portable.exe",
+        "electron/harness2-morphd-setup.exe",
         "platform package bin/morphd-engine.exe",
     }
 
@@ -167,7 +173,26 @@ def test_verify_release_accepts_explicit_unsigned_build_and_rejects_tampering(tm
     assert rejected_unsigned.returncode != 0
     assert "release is unsigned" in rejected_unsigned.stdout
 
-    (release / "harness2-morphd-cli-0.5.0.tgz").write_bytes(b"tampered")
+    (release / "harness2-morphd-cli-0.6.0.tgz").write_bytes(b"tampered")
     tampered = _verify(release, allow_unsigned=True)
     assert tampered.returncode != 0
     assert "checksum mismatch" in tampered.stdout
+
+
+def test_verify_release_portable_required_nsis_optional(tmp_path):
+    # A portable-only release (no NSIS) must pass: NSIS is optional per PRD v0.6.
+    release, engine = _write_release(tmp_path, nsis=False)
+    _generate_sbom(release, release / "sbom.cdx.json")
+    _write_signing_status(release, engine)
+    _write_checksums(release)
+
+    accepted = _verify(release, allow_unsigned=True)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert "release verification: OK" in accepted.stdout
+
+    # Removing the required portable artifact must fail verification.
+    (release / "electron" / "harness2-morphd-portable.exe").unlink()
+    _write_checksums(release)
+    rejected = _verify(release, allow_unsigned=True)
+    assert rejected.returncode != 0
+    assert "required desktop artifact missing" in rejected.stdout

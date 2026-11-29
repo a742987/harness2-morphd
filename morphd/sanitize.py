@@ -19,6 +19,7 @@ from . import store
 SECRET_FILE_PATTERNS = (
     ".env",
     ".env.*",
+    ".env*",  # C.3.6 superset: matches ".env_backup", ".envold", and any ".env"-prefixed name
     "*.env",
     ".credentials*",
     "credentials.json",

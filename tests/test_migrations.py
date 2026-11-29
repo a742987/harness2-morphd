@@ -42,7 +42,7 @@ def test_v0_migrates_and_preserves_unknown_fields_and_values(tmp_path):
                 }
             ]
         },
-        "install.json": {"app_version": "0.5.0", "hosts": [{"host": "dsh"}]},
+        "install.json": {"app_version": "0.6.0", "hosts": [{"host": "dsh"}]},
         "state.json": {"version": 0, "paused_until": None, "weekly": {"count": 3}},
     }
     for name, payload in payloads.items():

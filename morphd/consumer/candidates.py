@@ -50,6 +50,9 @@ class CandidateManager:
 
     def list(self, *, state: str | None = None, project_id: str | None = None) -> list[dict]:
         records = self.store.list_records("candidates")
+        records.sort(
+            key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or "")), reverse=True
+        )
         return [
             item
             for item in records
@@ -134,15 +137,68 @@ class CandidateManager:
             if rel in (candidate.get("candidate_tree") or {})
         }
         try:
+            # C.4.4: re-verify each target's pre-image INSIDE the write lock against the
+            # candidate's base content, closing the check-vs-write TOCTOU window.
+            expected_hashes = {
+                rel: engine_store.sha256_text(base_tree.get(rel) or "") for rel in changed
+            }
             self.hosts.apply_tree(
                 candidate["host"],
                 changed,
                 project_root=candidate.get("project"),
+                expected_hashes=expected_hashes,
             )
         except Exception:
             self.snapshots.restore(snapshot)
             raise
-        applied_hash = tree_digest(self.current_tree(candidate))
+        current_after = self.current_tree(candidate)
+        # C.4.4 hard condition #1 producer: re-scan the harness as it now exists on disk.
+        # If the applied state fails the same policy the stored candidate passed, something
+        # diverged during the write (or the target changed concurrently) — revert
+        # immediately and record the security failure so trial logic never runs on it.
+        post = check_candidate(
+            runtime=candidate["host"],
+            base_tree=base_tree,
+            candidate_tree=current_after,
+            appetite_name=effective.get("change_appetite", "conservative"),
+        )
+        if not post.ok:
+            self.snapshots.restore(snapshot)
+            trial = dict(candidate.get("trial") or {})
+            observed = list(trial.get("observed") or [])
+            observed.append(
+                {
+                    "session_id": None,
+                    "ended_at": _now(),
+                    "source": "post_apply_rescan",
+                    "signals": {"security_failed": True},
+                    "violations": list(post.violations[:5]),
+                }
+            )
+            trial["observed"] = observed
+            candidate.update(
+                {
+                    "state": "reverted",
+                    "reverted_at": _now(),
+                    "revert_reason": "security_failed",
+                    "trial": {**trial, "ended_at": _now()},
+                }
+            )
+            self.store.write_record("candidates", candidate_id, candidate)
+            self._sync_job(candidate)
+            self.store.append_log(
+                "candidate_security_failed",
+                candidate_id=candidate_id,
+                stage="post_apply_rescan",
+                violations=post.violations[:10],
+            )
+            raise ConsumerError(
+                "CANDIDATE_UNSAFE",
+                "应用后的 harness 重新扫描未通过，已立即自动还原。",
+                "查看安全原因；这条建议已自动回滚。",
+                details={"reason": "security_failed", "violations": post.violations[:10]},
+            )
+        applied_hash = tree_digest(current_after)
         baseline = self.baseline(candidate)
         candidate.update(
             {
@@ -246,7 +302,7 @@ class CandidateManager:
         self.store.append_log("candidate_reverted", candidate_id=candidate_id, reason=reason)
         return candidate
 
-    def feedback(self, candidate_id: str, reason: str, *, note: str = "") -> dict:
+    def feedback(self, candidate_id: str, reason: str, *, note: str = "", kind: str = "") -> dict:
         reasons = {
             "useful",
             "not_useful",
@@ -256,31 +312,65 @@ class CandidateManager:
             "already_known",
             "ignore",
             "not_this_kind",
+            # §5.9 feedback-loop presentation controls: indefinite project mute plus the
+            # matching un-mute actions (the UI sends an explicit kind for unmute_kind).
+            "mute_project",
+            "unmute_project",
+            "unmute_kind",
         }
         if reason not in reasons:
             raise ConsumerError("INVALID_REQUEST", "未知的反馈类型。", "选择有用的反馈原因。")
         candidate = self.get(candidate_id)
         feedback = list(candidate.get("feedback") or [])
-        feedback.append({"reason": reason, "note": note[:1000], "at": _now()})
+        entry = {"reason": reason, "note": note[:1000], "at": _now()}
+        target_kind = str(kind or "") or str(candidate.get("kind") or "")
+        if reason == "unmute_kind" and target_kind:
+            entry["kind"] = target_kind
+        feedback.append(entry)
         candidate["feedback"] = feedback
         self.store.write_record("candidates", candidate_id, candidate)
         stats = self.attention.record_feedback(
             str(candidate.get("project_id") or ""),
             reason,
-            candidate_kind=str(candidate.get("kind") or ""),
+            candidate_kind=target_kind,
         )
         if reason in ("not_useful", "wrong") and candidate.get("state") in ("applied", "trial"):
             candidate = self.revert(candidate_id, confirm=True, reason=f"feedback:{reason}")
         return {"ok": True, "candidate": candidate, "attention": stats}
 
     # --- trial ---------------------------------------------------------------
+    def _session_feedback_counts(self) -> dict[str, int]:
+        """Per-session negative user feedback (§ C.4.4 trial metric list: user_feedback)."""
+        counts: dict[str, int] = {}
+        for candidate in self.store.list_records("candidates"):
+            sid = str(candidate.get("session_id") or "")
+            if not sid:
+                continue
+            negative = sum(
+                1
+                for item in candidate.get("feedback") or []
+                if isinstance(item, dict) and item.get("reason") in ("not_useful", "wrong")
+            )
+            if negative:
+                counts[sid] = counts.get(sid, 0) + negative
+        return counts
+
     def baseline(self, candidate: dict, *, exclude_session_id: str | None = None) -> dict:
         applied = _parse(candidate.get("applied_at")) or datetime.now(timezone.utc)
+        domain = str(candidate.get("domain") or "") or None
+        feedback_counts = self._session_feedback_counts()
         sessions = []
         for session in self.store.list_records("sessions"):
             if session.get("host") != candidate.get("host"):
                 continue
             if session.get("project_id") != candidate.get("project_id"):
+                continue
+            # C.4.4: the baseline is scoped to the session domain as configured when the
+            # candidate was created; changing a project's domain must not silently mix old
+            # domains into the new baseline. Sessions without a stored domain (pre-v0.6
+            # records) remain eligible so history is not discarded.
+            session_domain = str(session.get("domain") or "")
+            if domain and session_domain and session_domain != domain:
                 continue
             if exclude_session_id and session.get("id") == exclude_session_id:
                 continue
@@ -295,12 +385,31 @@ class CandidateManager:
         signals = [s.get("signals") or {} for s in sessions]
         return {
             "n": len(sessions),
+            "domain": domain or "",
             "achieved_rate": (
                 sum(1 for s in signals if s.get("achieved") is True) / len(signals) if signals else None
             ),
+            # delivered is part of the C.4.4 metric list; None-valued signals stay unknown
+            # and are excluded from the median-like rate rather than counted as failures.
+            "delivered_rate": (
+                sum(1 for s in signals if s.get("delivered") is True)
+                / len([s for s in signals if s.get("delivered") is not None])
+                if any(s.get("delivered") is not None for s in signals)
+                else None
+            ),
             "corrections": _median([float(s.get("corrections", 0) or 0) for s in signals]),
             "tool_loops": _median([float(s.get("tool_loops", 0) or 0) for s in signals]),
-            "turns": _median([float(s.get("turns", 0) or 0) for s in signals]),
+            "turns": _median(
+                [
+                    float(s.get("turns"))
+                    if s.get("turns") is not None
+                    else float(len(session.get("user_turns") or []))
+                    for s, session in zip(signals, sessions)
+                ]
+            ),
+            "user_feedback": _median(
+                [float(feedback_counts.get(str(s.get("id")), 0)) for s in sessions]
+            ),
             "session_ids": [s.get("id") for s in sessions],
         }
 
@@ -321,6 +430,11 @@ class CandidateManager:
                     "session_id": session.get("id"),
                     "ended_at": session.get("ended_at"),
                     "signals": session.get("signals") or {},
+                    # C.4.4 trial metric list: per-session user_feedback (negative feedback
+                    # recorded against candidates produced by that session).
+                    "user_feedback": int(
+                        self._session_feedback_counts().get(str(session.get("id")), 0)
+                    ),
                 }
             )
             trial["observed"] = observed
@@ -377,13 +491,6 @@ class CandidateManager:
                     "hard": True,
                     "reason": "delivered_false",
                 }
-            if signals.get("crash") is True:
-                return {
-                    "candidate_id": candidate.get("id"),
-                    "revert": True,
-                    "hard": True,
-                    "reason": "host_crash",
-                }
             if signals.get("user_reverted") is True:
                 return {
                     "candidate_id": candidate.get("id"),
@@ -391,6 +498,19 @@ class CandidateManager:
                     "hard": True,
                     "reason": "user_reverted",
                 }
+        # C.4.4 hard condition #6: a host crash is only attributed to the candidate when it
+        # repeats under the same candidate — two consecutive trial sessions carrying the
+        # crash signal (produced from abnormal host exits by the lifecycle layer).
+        last_two_signals = [(o.get("signals") or {}) for o in observed[-2:]]
+        if len(last_two_signals) == 2 and all(
+            s.get("crash") is True for s in last_two_signals
+        ):
+            return {
+                "candidate_id": candidate.get("id"),
+                "revert": True,
+                "hard": True,
+                "reason": "host_crash",
+            }
         if (
             base_corr is not None
             and len(last_two) == 2

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -110,7 +111,7 @@ def _isolate(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(hosts_module, "host_running", lambda kind: False)
 
 
-def _fake_host(path: Path, output: str) -> Path:
+def _fake_host(path: Path, output: str, *, package: str | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(
         (
@@ -119,11 +120,24 @@ def _fake_host(path: Path, output: str) -> Path:
             "exit /b 0\r\n"
         ).encode("utf-8")
     )
+    if package:
+        # C.3.7 package-name marker: a manifest with the expected npm name next to the
+        # executable makes the fake a structurally valid auto-discovery candidate.
+        (path.parent / "package.json").write_text(
+            json.dumps({"name": package, "version": "0.0.0"}), encoding="utf-8"
+        )
     return path
 
 
 def _set_config(monkeypatch, kind: str, config_dir: Path) -> Path:
     config_dir.mkdir(parents=True, exist_ok=True)
+    # C.3.7 config-structure marker (never the directory name alone).
+    if kind == "dsh":
+        (config_dir / "profiles").mkdir(exist_ok=True)
+    elif kind == "claude-code":
+        (config_dir / "settings.json").write_text("{}", encoding="utf-8")
+    else:
+        (config_dir / "config.toml").write_text("", encoding="utf-8")
     monkeypatch.setenv(CONFIG_ENV[kind], str(config_dir))
     return config_dir
 
@@ -147,7 +161,7 @@ def _record(
         "executable": str(executable),
         "install_dir": str(executable.parent),
         "config_dir": str(config_dir),
-        "adapter_version": "0.5.0",
+        "adapter_version": "0.6.0",
         "integration": "wrapper",
         "wrapper": str(executable.parent / "wrapper.cmd"),
         "backups": [],
@@ -163,7 +177,7 @@ def _write_records(store: ConsumerStore, records: list[dict]) -> None:
         store.install_path,
         {
             "version": 1,
-            "app_version": "0.5.0",
+            "app_version": "0.6.0",
             "platform": "win32-x64",
             "hosts": records,
         },
@@ -187,7 +201,7 @@ def _snapshot(root: Path) -> list[tuple[str, str, bytes]]:
 
 def test_registry_uninstall_and_app_paths_discovery(tmp_path, monkeypatch):
     _isolate(monkeypatch, tmp_path)
-    executable = _fake_host(tmp_path / "registry" / "dsh.cmd", "dsh 0.2.1-registry")
+    executable = _fake_host(tmp_path / "registry" / "dsh.cmd", "dsh 0.2.1-registry", package="@deepseek-ai/dsh")
     config = _set_config(monkeypatch, "dsh", tmp_path / "dsh-config")
     registry = FakeWinreg()
     registry.add_uninstall(
@@ -230,7 +244,7 @@ def test_registry_uninstall_and_app_paths_discovery(tmp_path, monkeypatch):
 
 def test_running_host_blocks_adapt_without_writes(tmp_path, monkeypatch):
     _isolate(monkeypatch, tmp_path)
-    executable = _fake_host(tmp_path / "install" / "dsh.cmd", "dsh 0.2.1")
+    executable = _fake_host(tmp_path / "install" / "dsh.cmd", "dsh 0.2.1", package="@deepseek-ai/dsh")
     monkeypatch.setenv("PATH", str(executable.parent))
     _set_config(monkeypatch, "dsh", tmp_path / "dsh-config")
     manager = HostManager(_store(tmp_path))
@@ -274,8 +288,8 @@ def test_registry_identity_is_enforced(tmp_path, monkeypatch):
 
 def test_dedupe_and_multiple_versions_are_preserved(tmp_path, monkeypatch):
     _isolate(monkeypatch, tmp_path)
-    first = _fake_host(tmp_path / "bin-one" / "dsh.cmd", "dsh 0.2.1-one")
-    second = _fake_host(tmp_path / "bin-two" / "dsh.cmd", "dsh 0.2.2-two")
+    first = _fake_host(tmp_path / "bin-one" / "dsh.cmd", "dsh 0.2.1-one", package="@deepseek-ai/dsh")
+    second = _fake_host(tmp_path / "bin-two" / "dsh.cmd", "dsh 0.2.2-two", package="@deepseek-ai/dsh")
     _set_config(monkeypatch, "dsh", tmp_path / "dsh-config")
     monkeypatch.setenv("PATH", f"{first.parent}{os.pathsep}{second.parent}")
     registry = FakeWinreg()
@@ -312,8 +326,8 @@ def test_dedupe_and_multiple_versions_are_preserved(tmp_path, monkeypatch):
 
 def test_installed_upgrade_and_repair_states(tmp_path, monkeypatch):
     _isolate(monkeypatch, tmp_path)
-    old = _fake_host(tmp_path / "bin-old" / "dsh.cmd", "dsh 0.2.1-old")
-    new = _fake_host(tmp_path / "bin-new" / "dsh.cmd", "dsh 0.2.2-new")
+    old = _fake_host(tmp_path / "bin-old" / "dsh.cmd", "dsh 0.2.1-old", package="@deepseek-ai/dsh")
+    new = _fake_host(tmp_path / "bin-new" / "dsh.cmd", "dsh 0.2.2-new", package="@deepseek-ai/dsh")
     config = _set_config(monkeypatch, "dsh", tmp_path / "dsh-config")
     monkeypatch.setenv("PATH", f"{old.parent}{os.pathsep}{new.parent}")
     store = _store(tmp_path)
@@ -357,8 +371,8 @@ def test_installed_upgrade_and_repair_states(tmp_path, monkeypatch):
 
 def test_unsupported_candidate_stays_incompatible(tmp_path, monkeypatch):
     _isolate(monkeypatch, tmp_path)
-    supported = _fake_host(tmp_path / "bin-supported" / "dsh.cmd", "dsh 0.2.1")
-    unsupported = _fake_host(tmp_path / "bin-future" / "dsh.cmd", "dsh 0.3.0")
+    supported = _fake_host(tmp_path / "bin-supported" / "dsh.cmd", "dsh 0.2.1", package="@deepseek-ai/dsh")
+    unsupported = _fake_host(tmp_path / "bin-future" / "dsh.cmd", "dsh 0.3.0", package="@deepseek-ai/dsh")
     config = _set_config(monkeypatch, "dsh", tmp_path / "dsh-config")
     monkeypatch.setenv("PATH", f"{supported.parent}{os.pathsep}{unsupported.parent}")
     store = _store(tmp_path)
@@ -376,7 +390,7 @@ def test_unsupported_candidate_stays_incompatible(tmp_path, monkeypatch):
 
 def test_registry_failures_degrade_gracefully(tmp_path, monkeypatch):
     _isolate(monkeypatch, tmp_path)
-    executable = _fake_host(tmp_path / "bin" / "dsh.cmd", "dsh 0.2.1")
+    executable = _fake_host(tmp_path / "bin" / "dsh.cmd", "dsh 0.2.1", package="@deepseek-ai/dsh")
     _set_config(monkeypatch, "dsh", tmp_path / "dsh-config")
     monkeypatch.setenv("PATH", str(executable.parent))
     failing = FakeWinreg()
@@ -397,7 +411,7 @@ def test_registry_failures_degrade_gracefully(tmp_path, monkeypatch):
 
 def test_discovery_is_zero_write_to_host_config(tmp_path, monkeypatch):
     _isolate(monkeypatch, tmp_path)
-    executable = _fake_host(tmp_path / "bin" / "dsh.cmd", "dsh 0.2.1")
+    executable = _fake_host(tmp_path / "bin" / "dsh.cmd", "dsh 0.2.1", package="@deepseek-ai/dsh")
     config = _set_config(monkeypatch, "dsh", tmp_path / "dsh-config")
     sentinel = config / "SENTINEL.txt"
     sentinel.write_text("do not touch\n", encoding="utf-8")

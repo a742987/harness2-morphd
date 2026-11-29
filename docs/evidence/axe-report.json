@@ -1,17 +1,17 @@
 {
   "version": 1,
-  "generated_at": "2026-10-24T09:28:35.652Z",
+  "generated_at": "2026-11-28T01:59:13.317Z",
   "command": "npm --prefix consumer/web run test:visual:matrix",
   "passed": true,
   "fatal": "",
   "environment": {
     "platform": "win32 x64",
-    "node": "v24.12.0",
+    "node": "v26.13.1",
     "edge": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
   },
   "server": {
-    "url": "http://127.0.0.1:11928/",
-    "app_version": "0.5.0"
+    "url": "http://127.0.0.1:1745/",
+    "app_version": "0.6.0"
   },
   "axe": {
     "version": "4.14.0",
@@ -21,237 +21,568 @@
       "moderate": 0,
       "minor": 0,
       "unknown": 0,
-      "scans": 35
+      "scans": 47
     }
+  },
+  "baseline": {
+    "path": "docs/evidence/visual-baseline.json",
+    "status": "drift",
+    "drift": [
+      "home-dark",
+      "home-125",
+      "history-125",
+      "history-150",
+      "home-150-dark",
+      "budget-125",
+      "privacy-125",
+      "advanced-125",
+      "learning-125",
+      "candidate-modal-keyboard",
+      "keyboard-revert-confirm"
+    ],
+    "overflow": []
   },
   "screenshots": [
     {
       "name": "onboarding-host-light",
       "file": "docs/evidence/ui/onboarding-host-light.png",
       "state": "Onboarding · find host · blank temporary home",
-      "scan": "onboarding-host-light"
+      "scan": "onboarding-host-light",
+      "sha256": "52a01ae9c89d5b7f82cf7807bc6837d28fe6c9f0d184bc344045617afde27444",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1100
     },
     {
       "name": "onboarding-model-light",
       "file": "docs/evidence/ui/onboarding-model-light.png",
       "state": "Onboarding · recursive model",
-      "scan": "onboarding-model-light"
+      "scan": "onboarding-model-light",
+      "sha256": "f241a6ffad84dd10eb978e8af6aa094fc05e6bfac50d6ef22d4dadc4672745d2",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1452
     },
     {
       "name": "onboarding-budget-light",
       "file": "docs/evidence/ui/onboarding-budget-light.png",
       "state": "Onboarding · budget and privacy",
-      "scan": "onboarding-budget-light"
+      "scan": "onboarding-budget-light",
+      "sha256": "6e6e717e979690bf82474f349447c978c8f7dbfc2bfbdc7259d7d8205e459689",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1100
     },
     {
       "name": "home-light",
       "file": "docs/evidence/ui/home-light.png",
       "state": "home · light · 100%",
-      "scan": "home-light"
+      "scan": "home-light",
+      "sha256": "a7990108433fb5d607298233d35ae3a3357bff23d6819fd72dc7a6c95d1d8ae9",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1748
     },
     {
       "name": "hosts-light",
       "file": "docs/evidence/ui/hosts-light.png",
       "state": "hosts · light · 100%",
-      "scan": "hosts-light"
+      "scan": "hosts-light",
+      "sha256": "49d7e9fbca596b68f169101329eee94be5c26b7d67102ace6dca51d3c1f2f436",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1550
     },
     {
       "name": "models-light",
       "file": "docs/evidence/ui/models-light.png",
       "state": "models · light · 100%",
-      "scan": "models-light"
+      "scan": "models-light",
+      "sha256": "8861a0554e9c290ce6fd3a089c18cb33a69706b4c9cf8f648cd987deee36856d",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1936
     },
     {
       "name": "learning-light",
       "file": "docs/evidence/ui/learning-light.png",
       "state": "learning · light · 100%",
-      "scan": "learning-light"
+      "scan": "learning-light",
+      "sha256": "65683ebe4630073f30110b7a4d37e48e2680030a3593ab0240e8fbb4021609b5",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 3540
     },
     {
       "name": "budget-light",
       "file": "docs/evidence/ui/budget-light.png",
       "state": "budget · light · 100%",
-      "scan": "budget-light"
+      "scan": "budget-light",
+      "sha256": "e503f660bec04e1d65dfd1e446ced2a5de6eddd356a340f007f4205c2f73d1d3",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1423
     },
     {
       "name": "history-light",
       "file": "docs/evidence/ui/history-light.png",
       "state": "history · light · 100%",
-      "scan": "history-light"
+      "scan": "history-light",
+      "sha256": "5af51195f8053c74f9d6b659853025f5a50c0026f4ea0e129c70a18437d17b6b",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1100
     },
     {
       "name": "privacy-light",
       "file": "docs/evidence/ui/privacy-light.png",
       "state": "privacy · light · 100%",
-      "scan": "privacy-light"
+      "scan": "privacy-light",
+      "sha256": "7c8e882d563163104fe7578faf7f62c85f400e56a17a348a1473a301b1d9ab51",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 2041
     },
     {
       "name": "diagnostics-light",
       "file": "docs/evidence/ui/diagnostics-light.png",
       "state": "diagnostics · light · 100%",
-      "scan": "diagnostics-light"
+      "scan": "diagnostics-light",
+      "sha256": "a17bc94fd55d5119e0d0efa0445471017f644737e54e41157a71fc93a631aa01",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 2169
     },
     {
       "name": "help-light",
       "file": "docs/evidence/ui/help-light.png",
       "state": "help · light · 100%",
-      "scan": "help-light"
+      "scan": "help-light",
+      "sha256": "20ffa4f36e84a144eb6c01f812da5015881358d48bcd8f4a7fa547935039a722",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 4165
     },
     {
       "name": "advanced-light",
       "file": "docs/evidence/ui/advanced-light.png",
       "state": "advanced · light · 100%",
-      "scan": "advanced-light"
+      "scan": "advanced-light",
+      "sha256": "cb236199188eec47b2c2f70f2622144e9d46053ebe4e1c78b0d8cba1e09cee57",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1993
     },
     {
       "name": "home-dark",
       "file": "docs/evidence/ui/home-dark.png",
       "state": "home · dark · 100%",
-      "scan": "home-dark"
+      "scan": "home-dark",
+      "sha256": "3fc45d5ec1db2b0d1ae6c347fd1417016c71404d4dab13bb594ded0e6b710988",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1748
     },
     {
       "name": "hosts-dark",
       "file": "docs/evidence/ui/hosts-dark.png",
       "state": "hosts · dark · 100%",
-      "scan": "hosts-dark"
+      "scan": "hosts-dark",
+      "sha256": "cd9d30681a32f3e58749b84440f493a7f7cc025f0cb4c31673ac65b658369a31",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1550
     },
     {
       "name": "models-dark",
       "file": "docs/evidence/ui/models-dark.png",
       "state": "models · dark · 100%",
-      "scan": "models-dark"
+      "scan": "models-dark",
+      "sha256": "26c2ca93027cfbb1489ca60ca96415b29ea296c5b08a8b5d80b15aedd6935b21",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1936
     },
     {
       "name": "learning-dark",
       "file": "docs/evidence/ui/learning-dark.png",
       "state": "learning · dark · 100%",
-      "scan": "learning-dark"
+      "scan": "learning-dark",
+      "sha256": "2c1e78361ad8286556df61ada144abe9ed1ef19c874d376bbc199519c2a062f2",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 3540
     },
     {
       "name": "budget-dark",
       "file": "docs/evidence/ui/budget-dark.png",
       "state": "budget · dark · 100%",
-      "scan": "budget-dark"
+      "scan": "budget-dark",
+      "sha256": "c712b560a43843078a6daf808d37e53d26f2ae639f613ff32fafd35b424f6064",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1423
     },
     {
       "name": "history-dark",
       "file": "docs/evidence/ui/history-dark.png",
       "state": "history · dark · 100%",
-      "scan": "history-dark"
+      "scan": "history-dark",
+      "sha256": "2fce2c55296ffdf1e976e94a70e056dfa2ea5da012570a7ae2e56c2d28076669",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1100
     },
     {
       "name": "privacy-dark",
       "file": "docs/evidence/ui/privacy-dark.png",
       "state": "privacy · dark · 100%",
-      "scan": "privacy-dark"
+      "scan": "privacy-dark",
+      "sha256": "cfab8ae142e59333e7dd861a973408b92f700935edefd2e28f8ece22865b0467",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 2041
     },
     {
       "name": "diagnostics-dark",
       "file": "docs/evidence/ui/diagnostics-dark.png",
       "state": "diagnostics · dark · 100%",
-      "scan": "diagnostics-dark"
+      "scan": "diagnostics-dark",
+      "sha256": "fac5aa9694eea8d100051c23f31ee3e0be7f8e683abbd61bcfb5f86546359116",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 2169
     },
     {
       "name": "help-dark",
       "file": "docs/evidence/ui/help-dark.png",
       "state": "help · dark · 100%",
-      "scan": "help-dark"
+      "scan": "help-dark",
+      "sha256": "4e42e604f1405ba4f9788983ff9a7b7e7f2feb896da146ba3eed029e97a6a501",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 4165
     },
     {
       "name": "advanced-dark",
       "file": "docs/evidence/ui/advanced-dark.png",
       "state": "advanced · dark · 100%",
-      "scan": "advanced-dark"
+      "scan": "advanced-dark",
+      "sha256": "72f3a12ef57ef4305ee97626c06c08f3dedf0f9600826f6a155625041def5d87",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1993
     },
     {
       "name": "home-125",
       "file": "docs/evidence/ui/home-125.png",
       "state": "home · light · 125% DPI",
-      "scan": "home-125"
+      "scan": "home-125",
+      "sha256": "1050d576475587ef9cc7f461720060f72fc307ec056bd0c1dca7dcbb7a26e2a2",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 1799
     },
     {
       "name": "home-150",
       "file": "docs/evidence/ui/home-150.png",
       "state": "home · light · 150% DPI",
-      "scan": "home-150"
+      "scan": "home-150",
+      "sha256": "684aef0ba42e929cc7b0eab279bbc2732ba7756919545ceff98142ffe47c0d61",
+      "overflowX": false,
+      "scrollWidth": 960,
+      "clientWidth": 960,
+      "scrollHeight": 2375
     },
     {
       "name": "hosts-125",
       "file": "docs/evidence/ui/hosts-125.png",
       "state": "hosts · light · 125% DPI",
-      "scan": "hosts-125"
+      "scan": "hosts-125",
+      "sha256": "75739aed6a5dfae898babcf0b76d4249ca715403b188b656571273cfe56e5175",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 1694
     },
     {
       "name": "hosts-150",
       "file": "docs/evidence/ui/hosts-150.png",
       "state": "hosts · light · 150% DPI",
-      "scan": "hosts-150"
+      "scan": "hosts-150",
+      "sha256": "53aab53990b7831a1c71d04d01e0af27accba043ca1475a5152f6a81d301bdb6",
+      "overflowX": false,
+      "scrollWidth": 960,
+      "clientWidth": 960,
+      "scrollHeight": 1856
     },
     {
       "name": "history-125",
       "file": "docs/evidence/ui/history-125.png",
       "state": "history · light · 125% DPI",
-      "scan": "history-125"
+      "scan": "history-125",
+      "sha256": "ba6438c097d61c4b0d8a44674959b6b6e9d5160cc5350793642289f8b7f09d8c",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 880
     },
     {
       "name": "history-150",
       "file": "docs/evidence/ui/history-150.png",
       "state": "history · light · 150% DPI",
-      "scan": "history-150"
+      "scan": "history-150",
+      "sha256": "87459aa421c3e57996377462a8bbf574e7c3395060eae6ba0ba7836e40f6bb57",
+      "overflowX": false,
+      "scrollWidth": 960,
+      "clientWidth": 960,
+      "scrollHeight": 733
     },
     {
       "name": "models-125",
       "file": "docs/evidence/ui/models-125.png",
       "state": "models · light · 125% DPI",
-      "scan": "models-125"
+      "scan": "models-125",
+      "sha256": "affc91bb00c02457128695b87188cec0517afb1e076b5819b2e5629c7e63d261",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 2203
     },
     {
       "name": "models-150",
       "file": "docs/evidence/ui/models-150.png",
       "state": "models · light · 150% DPI",
-      "scan": "models-150"
+      "scan": "models-150",
+      "sha256": "bd6179e560f490b8f4df772e7481c00a0d8890e6ffdd09f6fccc21dbb9f34fcf",
+      "overflowX": false,
+      "scrollWidth": 960,
+      "clientWidth": 960,
+      "scrollHeight": 2307
+    },
+    {
+      "name": "home-125-dark",
+      "file": "docs/evidence/ui/home-125-dark.png",
+      "state": "home · dark · 125% DPI",
+      "scan": "home-125-dark",
+      "sha256": "e536acda4c549cda00a8d2e8ca349daf98ad5cea8386df8accd3f9a664f59b4a",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 1799
+    },
+    {
+      "name": "home-150-dark",
+      "file": "docs/evidence/ui/home-150-dark.png",
+      "state": "home · dark · 150% DPI",
+      "scan": "home-150-dark",
+      "sha256": "513e70cf131f6facbbdf7263c263ecaf978b2d6c217867400e58e2cfb8af05c2",
+      "overflowX": false,
+      "scrollWidth": 960,
+      "clientWidth": 960,
+      "scrollHeight": 2375
+    },
+    {
+      "name": "history-125-dark",
+      "file": "docs/evidence/ui/history-125-dark.png",
+      "state": "history · dark · 125% DPI",
+      "scan": "history-125-dark",
+      "sha256": "84dcc7f62e0209af9f5f8671f5716230466ea5e1b693467bba9a087da533a971",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 880
+    },
+    {
+      "name": "history-150-dark",
+      "file": "docs/evidence/ui/history-150-dark.png",
+      "state": "history · dark · 150% DPI",
+      "scan": "history-150-dark",
+      "sha256": "ed5f62bc0aad0a778b31f716aa64e3379e19f7cc675867e053e2dc03b14e9bf8",
+      "overflowX": false,
+      "scrollWidth": 960,
+      "clientWidth": 960,
+      "scrollHeight": 733
+    },
+    {
+      "name": "budget-125",
+      "file": "docs/evidence/ui/budget-125.png",
+      "state": "budget · light · 125% DPI",
+      "scan": "budget-125",
+      "sha256": "47756e7875cdced26052d381c0b4d6394741d537d5f682c6851759780e8e5380",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 1459
+    },
+    {
+      "name": "privacy-125",
+      "file": "docs/evidence/ui/privacy-125.png",
+      "state": "privacy · light · 125% DPI",
+      "scan": "privacy-125",
+      "sha256": "9ab493da6d64d5407696d2eb194df649e5b2ce8ede55b57f18795f997bb73548",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 2112
+    },
+    {
+      "name": "diagnostics-125",
+      "file": "docs/evidence/ui/diagnostics-125.png",
+      "state": "diagnostics · light · 125% DPI",
+      "scan": "diagnostics-125",
+      "sha256": "0e0720c5088072a581cc45dc9505da5ccd308a50af1ca6d6bccecf516b2ad6a5",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 2351
+    },
+    {
+      "name": "help-125",
+      "file": "docs/evidence/ui/help-125.png",
+      "state": "help · light · 125% DPI",
+      "scan": "help-125",
+      "sha256": "de0a39a1e7ec58f927fcb1538fef7a4d6e8a4094c136ff2ed6d3256b2a0a89db",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 4327
+    },
+    {
+      "name": "advanced-125",
+      "file": "docs/evidence/ui/advanced-125.png",
+      "state": "advanced · light · 125% DPI",
+      "scan": "advanced-125",
+      "sha256": "101b2017d8e7cced746c35cc8b7ceab053bd014279a20fb64bfee86c42539cbe",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 2042
+    },
+    {
+      "name": "learning-125",
+      "file": "docs/evidence/ui/learning-125.png",
+      "state": "learning · light · 125% DPI",
+      "scan": "learning-125",
+      "sha256": "4a3cca06fb972ca5058356d944adfdc8db40c6a45311e6c8f2f5dce3ea1fa1ee",
+      "overflowX": false,
+      "scrollWidth": 1152,
+      "clientWidth": 1152,
+      "scrollHeight": 3687
     },
     {
       "name": "home-mobile",
       "file": "docs/evidence/ui/home-mobile.png",
       "state": "home · light · mobile 375px",
-      "scan": "home-mobile"
+      "scan": "home-mobile",
+      "sha256": "4a9b30859fe8985afef81ddf1cd05c13f219a66f6e21698c4581aded16dff402",
+      "overflowX": false,
+      "scrollWidth": 375,
+      "clientWidth": 375,
+      "scrollHeight": 3259
+    },
+    {
+      "name": "models-mobile",
+      "file": "docs/evidence/ui/models-mobile.png",
+      "state": "models · provider form · mobile 375px",
+      "scan": "models-mobile",
+      "sha256": "a7be64b083098f04dea1ee5922a2d227f6e74388274e4d367323dafbef96342f",
+      "overflowX": false,
+      "scrollWidth": 375,
+      "clientWidth": 375,
+      "scrollHeight": 3281
+    },
+    {
+      "name": "history-mobile",
+      "file": "docs/evidence/ui/history-mobile.png",
+      "state": "history · inbox card modal · mobile 375px",
+      "scan": "history-mobile",
+      "sha256": "86abdc25754efd1cad7480fb964d1f12904e26b4625d135723ea0247ef39a68d",
+      "overflowX": false,
+      "scrollWidth": 375,
+      "clientWidth": 375,
+      "scrollHeight": 1216
     },
     {
       "name": "home-xl-high",
       "file": "docs/evidence/ui/home-xl-high.png",
       "state": "home · light · xlarge font + high contrast",
-      "scan": "home-xl-high"
+      "scan": "home-xl-high",
+      "sha256": "9c4a9da6f2d4fcbd3c9df80b993c01029a71dfe848a9b91369caaf67d2ed221a",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 2020
     },
     {
       "name": "candidate-modal-light",
       "file": "docs/evidence/ui/candidate-modal-light.png",
       "state": "candidate modal · light",
-      "scan": "candidate-modal-light"
+      "scan": "candidate-modal-light",
+      "sha256": "1845bf882abb460a011cc295a9552a656e53dd50cbc9b78301ad6b38af6133dd",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1748
     },
     {
       "name": "candidate-modal-dark",
       "file": "docs/evidence/ui/candidate-modal-dark.png",
       "state": "candidate modal · dark",
-      "scan": "candidate-modal-dark"
+      "scan": "candidate-modal-dark",
+      "sha256": "10a3f1f1216358f960e72a581ffc1abfcf9cb017c500a82e8e3fae76f9170b81",
+      "overflowX": false,
+      "scrollWidth": 1440,
+      "clientWidth": 1440,
+      "scrollHeight": 1748
     },
     {
       "name": "keyboard-nav-focus",
       "file": "docs/evidence/ui/keyboard-nav-focus.png",
       "state": "keyboard · focused primary navigation",
-      "scan": ""
+      "scan": "",
+      "sha256": "0774b84edff7f85b7cc3c3d3aeacbfdb1a77a973d22d791de035c8f5bd1a18ec",
+      "overflowX": false
     },
     {
       "name": "candidate-modal-keyboard",
       "file": "docs/evidence/ui/candidate-modal-keyboard.png",
       "state": "keyboard · candidate modal opened with Enter",
-      "scan": ""
+      "scan": "",
+      "sha256": "8ee2293f0668d1f6816e528a482d3f29c14d310ed191d6c15d14ec788e6331e1",
+      "overflowX": false
     },
     {
       "name": "keyboard-revert-confirm",
       "file": "docs/evidence/ui/keyboard-revert-confirm.png",
       "state": "keyboard · revert confirmation before actual restore",
-      "scan": ""
+      "scan": "",
+      "sha256": "2fe7632e6f3b56bb75f7b56ff37cfcf7c0cf15e695937dc62c4ff9b6a69485fc",
+      "overflowX": false
     }
   ],
   "scans": [
@@ -261,7 +592,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     },
     {
@@ -270,7 +601,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     },
     {
@@ -279,7 +610,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     },
     {
@@ -288,7 +619,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     },
     {
@@ -297,7 +628,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "hosts · morphd",
+      "title": "宿主 · harness2-morphd",
       "violations": []
     },
     {
@@ -306,7 +637,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "models · morphd",
+      "title": "模型 · harness2-morphd",
       "violations": []
     },
     {
@@ -315,7 +646,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "learning · morphd",
+      "title": "学习 · harness2-morphd",
       "violations": []
     },
     {
@@ -324,7 +655,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "budget · morphd",
+      "title": "预算 · harness2-morphd",
       "violations": []
     },
     {
@@ -333,7 +664,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "history · morphd",
+      "title": "历史 · harness2-morphd",
       "violations": []
     },
     {
@@ -342,7 +673,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "privacy · morphd",
+      "title": "隐私 · harness2-morphd",
       "violations": []
     },
     {
@@ -351,7 +682,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "diagnostics · morphd",
+      "title": "诊断 · harness2-morphd",
       "violations": []
     },
     {
@@ -360,7 +691,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "help · morphd",
+      "title": "帮助 · harness2-morphd",
       "violations": []
     },
     {
@@ -369,7 +700,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "advanced · morphd",
+      "title": "高级 · harness2-morphd",
       "violations": []
     },
     {
@@ -378,7 +709,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     },
     {
@@ -387,7 +718,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "hosts · morphd",
+      "title": "宿主 · harness2-morphd",
       "violations": []
     },
     {
@@ -396,7 +727,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "models · morphd",
+      "title": "模型 · harness2-morphd",
       "violations": []
     },
     {
@@ -405,7 +736,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "learning · morphd",
+      "title": "学习 · harness2-morphd",
       "violations": []
     },
     {
@@ -414,7 +745,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "budget · morphd",
+      "title": "预算 · harness2-morphd",
       "violations": []
     },
     {
@@ -423,7 +754,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "history · morphd",
+      "title": "历史 · harness2-morphd",
       "violations": []
     },
     {
@@ -432,7 +763,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "privacy · morphd",
+      "title": "隐私 · harness2-morphd",
       "violations": []
     },
     {
@@ -441,7 +772,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "diagnostics · morphd",
+      "title": "诊断 · harness2-morphd",
       "violations": []
     },
     {
@@ -450,7 +781,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "help · morphd",
+      "title": "帮助 · harness2-morphd",
       "violations": []
     },
     {
@@ -459,7 +790,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "advanced · morphd",
+      "title": "高级 · harness2-morphd",
       "violations": []
     },
     {
@@ -468,7 +799,7 @@
       "theme": "light",
       "viewport": "1152x880",
       "scale": 1.25,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     },
     {
@@ -477,7 +808,7 @@
       "theme": "light",
       "viewport": "960x733",
       "scale": 1.5,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     },
     {
@@ -486,7 +817,7 @@
       "theme": "light",
       "viewport": "1152x880",
       "scale": 1.25,
-      "title": "hosts · morphd",
+      "title": "宿主 · harness2-morphd",
       "violations": []
     },
     {
@@ -495,7 +826,7 @@
       "theme": "light",
       "viewport": "960x733",
       "scale": 1.5,
-      "title": "hosts · morphd",
+      "title": "宿主 · harness2-morphd",
       "violations": []
     },
     {
@@ -504,7 +835,7 @@
       "theme": "light",
       "viewport": "1152x880",
       "scale": 1.25,
-      "title": "history · morphd",
+      "title": "历史 · harness2-morphd",
       "violations": []
     },
     {
@@ -513,7 +844,7 @@
       "theme": "light",
       "viewport": "960x733",
       "scale": 1.5,
-      "title": "history · morphd",
+      "title": "历史 · harness2-morphd",
       "violations": []
     },
     {
@@ -522,7 +853,7 @@
       "theme": "light",
       "viewport": "1152x880",
       "scale": 1.25,
-      "title": "models · morphd",
+      "title": "模型 · harness2-morphd",
       "violations": []
     },
     {
@@ -531,7 +862,97 @@
       "theme": "light",
       "viewport": "960x733",
       "scale": 1.5,
-      "title": "models · morphd",
+      "title": "模型 · harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "home-125-dark",
+      "page": "",
+      "theme": "dark",
+      "viewport": "1152x880",
+      "scale": 1.25,
+      "title": "harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "home-150-dark",
+      "page": "",
+      "theme": "dark",
+      "viewport": "960x733",
+      "scale": 1.5,
+      "title": "harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "history-125-dark",
+      "page": "",
+      "theme": "dark",
+      "viewport": "1152x880",
+      "scale": 1.25,
+      "title": "历史 · harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "history-150-dark",
+      "page": "",
+      "theme": "dark",
+      "viewport": "960x733",
+      "scale": 1.5,
+      "title": "历史 · harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "budget-125",
+      "page": "",
+      "theme": "light",
+      "viewport": "1152x880",
+      "scale": 1.25,
+      "title": "预算 · harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "privacy-125",
+      "page": "",
+      "theme": "light",
+      "viewport": "1152x880",
+      "scale": 1.25,
+      "title": "隐私 · harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "diagnostics-125",
+      "page": "",
+      "theme": "light",
+      "viewport": "1152x880",
+      "scale": 1.25,
+      "title": "诊断 · harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "help-125",
+      "page": "",
+      "theme": "light",
+      "viewport": "1152x880",
+      "scale": 1.25,
+      "title": "帮助 · harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "advanced-125",
+      "page": "",
+      "theme": "light",
+      "viewport": "1152x880",
+      "scale": 1.25,
+      "title": "高级 · harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "learning-125",
+      "page": "",
+      "theme": "light",
+      "viewport": "1152x880",
+      "scale": 1.25,
+      "title": "学习 · harness2-morphd",
       "violations": []
     },
     {
@@ -540,7 +961,25 @@
       "theme": "light",
       "viewport": "375x900",
       "scale": 2,
-      "title": "morphd",
+      "title": "harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "models-mobile",
+      "page": "",
+      "theme": "light",
+      "viewport": "375x900",
+      "scale": 2,
+      "title": "模型 · harness2-morphd",
+      "violations": []
+    },
+    {
+      "name": "history-mobile",
+      "page": "",
+      "theme": "light",
+      "viewport": "375x900",
+      "scale": 2,
+      "title": "历史 · harness2-morphd",
       "violations": []
     },
     {
@@ -549,7 +988,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     },
     {
@@ -558,7 +997,7 @@
       "theme": "light",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     },
     {
@@ -567,7 +1006,7 @@
       "theme": "dark",
       "viewport": "1440x1100",
       "scale": 1,
-      "title": "morphd",
+      "title": "harness2-morphd",
       "violations": []
     }
   ],
@@ -597,7 +1036,7 @@
       "id": "nav-activation",
       "label": "Enter activates the focused navigation item",
       "ok": true,
-      "detail": "Focused 宿主/Hosts, then Enter; title is hosts · morphd",
+      "detail": "Focused 宿主/Hosts, then Enter; title is 宿主 · harness2-morphd",
       "evidence": ""
     },
     {
@@ -660,7 +1099,7 @@
       "id": "revert-flow",
       "label": "Revert confirmation opens by keyboard and restores the snapshot",
       "ok": true,
-      "detail": "card 4, revert 12; state=reverted; file restored=true",
+      "detail": "card 5, revert 18; state=reverted; file restored=true",
       "evidence": "docs/evidence/ui/keyboard-revert-confirm.png"
     }
   ],

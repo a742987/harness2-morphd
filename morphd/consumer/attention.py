@@ -1,6 +1,6 @@
 """Quiet hours, focus, pause/vacation, weekly caps and feedback-driven down-ranking.
 
-Analysis and presentation are deliberately decoupled (PRD §9.8): sessions always enqueue
+Analysis and presentation are deliberately decoupled (PRD §8.7): sessions always enqueue
 unless explicitly incognito/paused, while this module decides whether a suggestion may be
 surfaced proactively. Everything suppressed remains in the local inbox.
 """
@@ -265,6 +265,10 @@ class AttentionManager:
         iso = now.isocalendar()
         return f"{iso.year}-W{iso.week:02d}"
 
+    # PRD §4.7 / ADR-0009: the weekly proactive cap is enforced both per project and as a
+    # product-wide total, so several projects together can never exceed weekly_cap.
+    GLOBAL_WEEK_KEY = "_global"
+
     def weekly_count(self, project_id: str, *, now: datetime | None = None) -> int:
         state = self.state()
         week = state.get("weekly", {}).get(self.week_key(parse_now(now)), {})
@@ -273,12 +277,17 @@ class AttentionManager:
         except (TypeError, ValueError):
             return 0
 
+    def weekly_total(self, *, now: datetime | None = None) -> int:
+        return self.weekly_count(self.GLOBAL_WEEK_KEY, now=now)
+
     def _increment_weekly(self, project_id: str, *, now: datetime | None = None) -> int:
         state = self.state()
         key = self.week_key(parse_now(now))
         weeks = state.setdefault("weekly", {})
         week = weeks.setdefault(key, {})
         week[project_id] = int(week.get(project_id, 0)) + 1
+        if project_id != self.GLOBAL_WEEK_KEY:
+            week[self.GLOBAL_WEEK_KEY] = int(week.get(self.GLOBAL_WEEK_KEY, 0)) + 1
         # Keep only the current and adjacent week to keep state bounded.
         for old in sorted(weeks)[:-2]:
             weeks.pop(old, None)
@@ -288,25 +297,52 @@ class AttentionManager:
     def feedback_stats(self, project_id: str) -> dict:
         return dict(self.state().get("feedback", {}).get(project_id, {}))
 
+    def _trigger(self, stats: dict) -> str:
+        """Which down-rank trigger fired (C.4.4: 3 ignores OR 2 'not useful')."""
+        counts = stats.get("counts") or {}
+        if int(stats.get("consecutive_ignores", 0) or 0) >= 3:
+            return "ignores"
+        if self._effective_not_useful(stats, counts) >= 2:
+            return "not_useful"
+        return ""
+
+    @staticmethod
+    def _effective_not_useful(stats: dict, counts: dict) -> int:
+        # FR-C13: resume acknowledges the current generation of "not useful" counts, so
+        # later feedback of any kind cannot silently re-suppress an un-suppressed project.
+        raw = int(counts.get("not_useful", 0) or 0)
+        acked = int(stats.get("not_useful_acked", 0) or 0)
+        return max(0, raw - acked)
+
     def feedback_overview(self) -> dict:
-        """Projects that asked for a reason after repeated ignores/negative feedback."""
+        """Projects with a pending reason prompt, an active mute, or suppressed kinds."""
         prompts = []
         for project_id, stats in sorted(self.state().get("feedback", {}).items()):
-            if not isinstance(stats, dict) or not stats.get("ask_reason"):
+            if not isinstance(stats, dict):
+                continue
+            suppressed = sorted(stats.get("suppressed_kinds") or [])
+            muted = bool(stats.get("muted"))
+            if not (stats.get("ask_reason") or muted or suppressed):
                 continue
             counts = stats.get("counts") or {}
-            prompts.append(
-                {
-                    "project_id": project_id,
-                    "downranked": bool(stats.get("downranked")),
-                    "counts": {
-                        key: value
-                        for key, value in counts.items()
-                        if isinstance(value, int) and not isinstance(value, bool)
-                    },
-                    "quiet_until": stats.get("quiet_until"),
-                }
-            )
+            prompt = {
+                "project_id": project_id,
+                "downranked": bool(stats.get("downranked")),
+                "counts": {
+                    key: value
+                    for key, value in counts.items()
+                    if isinstance(value, int) and not isinstance(value, bool)
+                },
+                "quiet_until": stats.get("quiet_until"),
+            }
+            trigger = self._trigger(stats)
+            if trigger:
+                prompt["trigger"] = trigger
+            if suppressed:
+                prompt["suppressed_kinds"] = suppressed
+            if muted:
+                prompt["project_muted"] = True
+            prompts.append(prompt)
         return {"prompts": prompts}
 
     def respond_feedback(self, project_id: str, reason: str) -> dict:
@@ -315,27 +351,46 @@ class AttentionManager:
             self.record_feedback(project_id, reason)
         return self.reset_downrank(project_id, clear_quiet=reason == "resume")
 
+    # §5.9: presentation-control actions taken from the feedback loop. These are durable
+    # user choices, not quality ratings, so they never feed the down-rank counters.
+    MUTE_REASONS = ("mute_project", "unmute_project", "unmute_kind")
+
     def record_feedback(self, project_id: str, reason: str, *, candidate_kind: str = "") -> dict:
         state = self.state()
         projects = state.setdefault("feedback", {})
         stats = dict(projects.get(project_id, {}))
         counts = dict(stats.get("counts", {}))
-        counts[reason] = int(counts.get(reason, 0)) + 1
-        if reason == "ignore":
-            stats["consecutive_ignores"] = int(stats.get("consecutive_ignores", 0)) + 1
-        elif reason == "useful":
-            stats["consecutive_ignores"] = 0
-        elif reason == "applied":
-            stats["consecutive_ignores"] = 0
-        if reason == "not_this_kind" and candidate_kind:
-            kinds = set(stats.get("suppressed_kinds", []))
-            kinds.add(candidate_kind)
-            stats["suppressed_kinds"] = sorted(kinds)
-        if reason == "intrusive":
-            stats["quiet_until"] = (parse_now() + timedelta(days=7)).isoformat(timespec="seconds")
+        if reason in self.MUTE_REASONS:
+            if reason == "mute_project":
+                # §5.9 "静音项目": indefinite project mute until an explicit unmute.
+                stats["muted"] = True
+            elif reason == "unmute_project":
+                stats["muted"] = False
+            elif reason == "unmute_kind":
+                kinds = [k for k in (stats.get("suppressed_kinds") or []) if k != candidate_kind]
+                stats["suppressed_kinds"] = sorted(kinds)
+        else:
+            counts[reason] = int(counts.get(reason, 0)) + 1
+            if reason == "ignore":
+                stats["consecutive_ignores"] = int(stats.get("consecutive_ignores", 0)) + 1
+            elif reason == "useful":
+                stats["consecutive_ignores"] = 0
+            elif reason == "applied":
+                stats["consecutive_ignores"] = 0
+            if reason == "not_this_kind" and candidate_kind:
+                kinds = set(stats.get("suppressed_kinds", []))
+                kinds.add(candidate_kind)
+                stats["suppressed_kinds"] = sorted(kinds)
+            if reason == "intrusive":
+                stats["quiet_until"] = (parse_now() + timedelta(days=7)).isoformat(
+                    timespec="seconds"
+                )
         stats["counts"] = counts
         stats["updated_at"] = parse_now().isoformat(timespec="seconds")
-        if int(stats.get("consecutive_ignores", 0)) >= 3 or int(counts.get("not_useful", 0)) >= 2:
+        if (
+            int(stats.get("consecutive_ignores", 0)) >= 3
+            or self._effective_not_useful(stats, counts) >= 2
+        ):
             stats["downranked"] = True
             stats["ask_reason"] = True
         projects[project_id] = stats
@@ -350,6 +405,13 @@ class AttentionManager:
         stats["downranked"] = False
         stats["ask_reason"] = False
         stats["consecutive_ignores"] = 0
+        # FR-C13 durability: acknowledge every "not useful" seen so far. Without this the
+        # next feedback of any kind re-fired the lifetime `counts.not_useful >= 2` trigger
+        # and silently re-suppressed a project the user just resumed.
+        counts = stats.get("counts") or {}
+        stats["not_useful_acked"] = max(
+            int(stats.get("not_useful_acked", 0) or 0), int(counts.get("not_useful", 0) or 0)
+        )
         if clear_quiet:
             stats.pop("quiet_until", None)
         state.setdefault("feedback", {})[project_id] = stats
@@ -372,6 +434,8 @@ class AttentionManager:
         if self._in_quiet_hours(cadence.get("quiet_hours"), now):
             return {"present": False, "reason": "quiet_hours"}
         stats = self.feedback_stats(project_id)
+        if stats.get("muted"):
+            return {"present": False, "reason": "project_muted"}
         if stats.get("downranked"):
             return {"present": False, "reason": "downranked"}
         quiet_until = stats.get("quiet_until")
@@ -384,7 +448,8 @@ class AttentionManager:
         if kind in set(stats.get("suppressed_kinds", [])):
             return {"present": False, "reason": "kind_suppressed"}
         cap = int(cadence.get("weekly_cap", 2) or 0)
-        count = self.weekly_count(project_id, now=now)
+        # ADR-0009: both the per-project and the product-wide weekly bucket must have room.
+        count = max(self.weekly_count(project_id, now=now), self.weekly_total(now=now))
         if count >= cap:
             return {"present": False, "reason": "weekly_cap"}
         digest = cadence.get("digest", "weekly")

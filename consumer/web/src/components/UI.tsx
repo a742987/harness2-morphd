@@ -208,7 +208,12 @@ export function Field({
       <label htmlFor={htmlFor}>{label}</label>
       {children}
       {hint ? <p className="sub">{hint}</p> : null}
-      {error ? <p className="field-error">{error}</p> : null}
+      {error ? (
+        <p className="field-error">
+          <Icon name="alert" size={14} />
+          <span>{error}</span>
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -277,6 +282,7 @@ export function RadioCards<T extends string>({
   label: string;
   disabled?: boolean;
 }) {
+  const l = useL();
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   const focusAt = (index: number) => {
     const next = (index + options.length) % options.length;
@@ -297,6 +303,7 @@ export function RadioCards<T extends string>({
           aria-checked={value === option.value}
           tabIndex={value === option.value ? 0 : -1}
           disabled={disabled}
+          data-disabled-label={disabled ? l("不可用", "Unavailable") : undefined}
           className={`radio-card ${value === option.value ? "is-active" : ""}`}
           onClick={() => onChange(option.value)}
           onKeyDown={(event) => {

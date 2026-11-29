@@ -1,6 +1,6 @@
 {
   "name": "@harness2-morphd/desktop",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "harness2-morphd desktop shell for Windows 10/11 x64",
   "license": "Apache-2.0",
   "type": "module",
@@ -10,7 +10,7 @@
     "lint": "tsc -p tsconfig.json --noEmit",
     "start": "electron .",
     "dist": "npm run build && electron-builder",
-    "test": "node --test test/security.test.mjs"
+    "test": "npm run build && node --test test/"
   },
   "devDependencies": {
     "@types/node": "^22.10.1",
@@ -58,7 +58,11 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "deleteAppDataOnUninstall": false,
-      "include": "build/installer.nsh"
+      "include": "build/installer.nsh",
+      "artifactName": "harness2-morphd-setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "harness2-morphd-portable.${ext}"
     },
     "publish": null
   },

@@ -35,6 +35,10 @@ class BudgetSnapshot:
 
     def to_dict(self) -> dict:
         return {
+            # C.4.3: top-level spent/remaining mirror the monthly tier so the contract
+            # table `{monthly, session, job, spent, remaining}` is served verbatim.
+            "spent": round(self.monthly_spent, 6),
+            "remaining": round(max(0.0, self.monthly_limit - self.monthly_spent), 6),
             "monthly": {
                 "limit": self.monthly_limit,
                 "spent": round(self.monthly_spent, 6),

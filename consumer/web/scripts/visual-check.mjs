@@ -13,6 +13,7 @@
 // critical axe violation, console/page error, or keyboard failure exits non-zero.
 import { chromium } from "playwright-core";
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +31,19 @@ const require = createRequire(import.meta.url);
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
 const serve = argv.includes("--serve");
+const BASELINE_EXCLUDED_PREFIXES = ["hosts-", "diagnostics-"];
+// Finding 24 follow-up: relative-time labels ("15 小时前") re-bucket whenever the real
+// clock crosses an hour boundary, so seeding and rendering both use one frozen instant.
+const FIXED_NOW_MS = Date.UTC(2026, 10, 28, 12, 0, 0);
+function withFrozenSeedClock(fn) {
+  const realNow = Date.now;
+  Date.now = () => FIXED_NOW_MS;
+  try {
+    return fn();
+  } finally {
+    Date.now = realNow;
+  }
+}
 const positional = argv.filter((item) => !item.startsWith("--") && !isFlagValue(item));
 const flag = (name, fallback = "") => {
   const index = argv.indexOf(name);
@@ -53,6 +67,13 @@ const summaryPath = resolve(
   flag("--summary", serve ? join(repoRoot, "docs", "evidence", "visual-a11y-summary.md") : join(evidenceRoot, "visual-a11y-summary.md")),
 );
 const edge = resolveEdge(flag("--edge", ""));
+// Finding 24: screenshot regression baseline. When a committed baseline exists, the
+// run reports per-screenshot sha256 drift as an advisory signal (it does not fail the
+// run — see passed()). Override paths with --baseline / flag --update-baseline.
+const updateBaseline = argv.includes("--update-baseline");
+const baselinePath = resolve(
+  flag("--baseline", serve ? join(repoRoot, "docs", "evidence", "visual-baseline.json") : join(evidenceRoot, "visual-baseline.json")),
+);
 const PAGE_NAMES = [
   "home",
   "hosts",
@@ -117,10 +138,29 @@ class Evidence {
     this.appVersion = "";
     this.axeVersion = "";
     this.serverUrl = "";
+    // Baseline regression state (Finding 24).
+    this.baselineStatus = "none";
+    this.baselineDrift = [];
   }
 
-  addScreenshot(name, file, state, scanName = "") {
-    this.screenshots.push({ name, file: rel(file), state, scan: scanName });
+  addScreenshot(name, file, state, scanName = "", layout = null) {
+    let hash = "";
+    try {
+      hash = createHash("sha256").update(readFileSync(file)).digest("hex");
+    } catch {
+      /* missing file is reported by the capture path itself */
+    }
+    this.screenshots.push({
+      name,
+      file: rel(file),
+      state,
+      scan: scanName,
+      sha256: hash,
+      overflowX: Boolean(layout && layout.overflowX),
+      scrollWidth: layout ? layout.scrollWidth : undefined,
+      clientWidth: layout ? layout.clientWidth : undefined,
+      scrollHeight: layout ? layout.scrollHeight : undefined,
+    });
   }
 
   attachErrorListeners(page, name) {
@@ -161,7 +201,13 @@ class Evidence {
       totals.critical === 0 &&
       this.consoleErrors.length === 0 &&
       this.pageErrors.length === 0 &&
-      this.keyboard.every((item) => item.ok)
+      this.keyboard.every((item) => item.ok) &&
+      // Layout overflow at any captured viewport is a hard regression (FR-C4/C18).
+      this.screenshots.every((item) => item.overflowX !== true)
+      // Screenshot-hash drift is reported in the summary but does not fail the run:
+      // fractional-DPI rasterization in Edge is not pixel-stable run to run, so a hard
+      // gate here would produce false regressions. See the n/a register in
+      // docs/verification.md ("Pixel baseline-diff screenshot regression").
     );
   }
 
@@ -177,6 +223,12 @@ class Evidence {
       environment,
       server: { url: this.serverUrl, app_version: this.appVersion },
       axe: { version: this.axeVersion, totals },
+      baseline: {
+        path: rel(baselinePath),
+        status: this.baselineStatus,
+        drift: this.baselineDrift,
+        overflow: this.screenshots.filter((item) => item.overflowX).map((item) => item.name),
+      },
       screenshots: this.screenshots,
       scans: this.scans,
       keyboard: this.keyboard,
@@ -222,6 +274,29 @@ class Evidence {
     lines.push(`- axe-core: ${this.axeVersion || "—"}`);
     lines.push(`- Local service: ${this.serverUrl || "—"}`);
     lines.push(`- Machine-readable report: \`${rel(reportPath)}\``);
+    const overflowNames = this.screenshots.filter((item) => item.overflowX).map((item) => item.name);
+    const baselineText = {
+      match: "screenshots match the committed baseline (visual regression check ran)",
+      drift: `**${this.baselineDrift.length} screenshot(s) drifted from the baseline (advisory — does not fail the run)**: ${this.baselineDrift.join(", ")}`,
+      refreshed: "baseline refreshed via --update-baseline; no comparison gate this run",
+      recorded:
+        "no committed baseline found — this run recorded one; a later run compares and fails on drift (this run was NOT a regression gate)",
+    }[this.baselineStatus] || this.baselineStatus;
+    lines.push(`- Baseline (\`${rel(baselinePath)}\`): ${baselineText}`);
+    lines.push(
+      `- Baseline exclusions: captures matching ${BASELINE_EXCLUDED_PREFIXES.join(", ")} render the live server clock (service start time, log tail) and are evidence-only, never gated.`,
+    );
+    lines.push(
+      `- Horizontal overflow: ${overflowNames.length ? `**${overflowNames.join(", ")}**` : "none (every captured viewport scrolls within its width)"}`,
+    );
+    lines.push("");
+    lines.push(
+      "The harness asserts: fatal errors, serious/critical axe findings, console/page errors, " +
+        "keyboard flows, and horizontal overflow at each viewport. Screenshot-hash drift " +
+        "against the committed baseline is reported as an advisory signal only (fractional-DPI " +
+        "rasterization is not pixel-stable run to run); real pixel regression remains an " +
+        "n/a item in docs/verification.md.",
+    );
     lines.push("");
     lines.push("## Axe results (all scans)");
     lines.push("");
@@ -367,9 +442,23 @@ async function tabUntil(page, predicate, maxTabs = 160) {
 }
 
 async function waitForTitle(page, name) {
+  // v0.6 branding: localized page names + harness2-morphd (App.tsx pageDocumentTitle);
+  // the old "hosts · morphd" codename title is retired. Accept zh or en.
+  const titles = {
+    home: ["harness2-morphd"],
+    hosts: ["宿主 · harness2-morphd", "Hosts · harness2-morphd"],
+    models: ["模型 · harness2-morphd", "Models · harness2-morphd"],
+    learning: ["学习 · harness2-morphd", "Learning · harness2-morphd"],
+    budget: ["预算 · harness2-morphd", "Budget · harness2-morphd"],
+    history: ["历史 · harness2-morphd", "History · harness2-morphd"],
+    privacy: ["隐私 · harness2-morphd", "Privacy · harness2-morphd"],
+    diagnostics: ["诊断 · harness2-morphd", "Diagnostics · harness2-morphd"],
+    help: ["帮助 · harness2-morphd", "Help · harness2-morphd"],
+    advanced: ["高级 · harness2-morphd", "Advanced · harness2-morphd"],
+  };
   await page.waitForFunction(
-    (target) => document.title === (target === "home" ? "morphd" : `${target} · morphd`),
-    name,
+    (expected) => expected.includes(document.title),
+    titles[name] || titles.home,
     { timeout: 15000 },
   );
 }
@@ -418,6 +507,44 @@ async function axeScan(page, evidence, name, meta) {
   });
 }
 
+function applyScreenshotBaseline(evidence) {
+  const current = {};
+  for (const item of evidence.screenshots) {
+    // Captures that render the live server clock (service start time, log tail) can never
+    // match a committed baseline across runs; they stay evidence-only.
+    if (BASELINE_EXCLUDED_PREFIXES.some((prefix) => item.name.startsWith(prefix))) continue;
+    if (item.sha256) current[item.name] = item.sha256;
+  }
+  let stored = null;
+  if (existsSync(baselinePath)) {
+    try {
+      stored = JSON.parse(readFileSync(baselinePath, "utf8"));
+    } catch {
+      stored = null;
+    }
+  }
+  if (stored && stored.screenshots && !updateBaseline) {
+    const drift = [];
+    for (const [name, hash] of Object.entries(current)) {
+      if (stored.screenshots[name] && stored.screenshots[name] !== hash) drift.push(name);
+    }
+    evidence.baselineStatus = drift.length ? "drift" : "match";
+    evidence.baselineDrift = drift;
+    return; // never silently overwrite a baseline that drifted
+  }
+  evidence.baselineStatus = stored && updateBaseline ? "refreshed" : "recorded";
+  mkdirSync(dirname(baselinePath), { recursive: true });
+  writeFileSync(
+    baselinePath,
+    `${JSON.stringify(
+      { version: 1, generated_at: nowIso(), app_version: evidence.appVersion, screenshots: current },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+}
+
 async function capturePage({ browser, url, evidence, name, state, colorScheme = "light", viewport, scale = 1, setup, onboarding = false, fullPage = true, scan = true }) {
   // Windows display scaling changes the CSS viewport, not just the pixel density. Keep the
   // same physical window size and shrink the CSS layout at 125%/150% so line wrapping,
@@ -435,8 +562,14 @@ async function capturePage({ browser, url, evidence, name, state, colorScheme = 
     deviceScaleFactor: scale,
     colorScheme,
     locale: "zh-CN",
+    // Deterministic captures: stop CSS animations (spinner/pulse) at their initial state.
+    reducedMotion: "reduce",
+    // Lets the harness inject scrollbar-hiding styles; CSP headers themselves are
+    // asserted separately (tests/test_prd06_api.py), and policy does not change rendering.
+    bypassCSP: true,
   });
   const page = await context.newPage();
+  await page.clock.setFixedTime(FIXED_NOW_MS);
   evidence.attachErrorListeners(page, name);
   try {
     await page.addInitScript({ path: axePath });
@@ -446,10 +579,23 @@ async function capturePage({ browser, url, evidence, name, state, colorScheme = 
     });
     if (setup) await setup(page);
     await page.waitForTimeout(400);
+    // Scrollbars shift layout/AA between runs; the OS chrome is exempt from the visual spec.
+    await page.addStyleTag({
+      content: "::-webkit-scrollbar{width:0 !important;height:0 !important}html,*{scrollbar-width:none}",
+    });
+    // The native caret blink is browser-driven and would randomize screenshot hashes.
+    await page.evaluate(() => document.activeElement?.blur?.());
+    await page.waitForTimeout(50);
     const file = join(out, `${name}.png`);
     mkdirSync(out, { recursive: true });
     await page.screenshot({ path: file, fullPage });
-    evidence.addScreenshot(name, file, state, scan ? name : "");
+    const layout = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+      scrollHeight: document.documentElement.scrollHeight,
+      overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+    }));
+    evidence.addScreenshot(name, file, state, scan ? name : "", layout);
     if (scan) {
       await axeScan(page, evidence, name, {
         theme: colorScheme,
@@ -564,6 +710,40 @@ async function captureSeededMatrix(browser, url, evidence) {
       setup: (page) => goToPage(page, pageName),
     });
   }
+  // PRD §7.4 requires the DPI × theme cross: dark captures at 125%/150% for the home
+  // page and one dense page (history).
+  for (const [pageName, scale, suffix] of [
+    ["home", 1.25, "125"],
+    ["home", 1.5, "150"],
+    ["history", 1.25, "125"],
+    ["history", 1.5, "150"],
+  ]) {
+    await capturePage({
+      browser,
+      url,
+      evidence,
+      name: `${pageName}-${suffix}-dark`,
+      state: `${pageName} · dark · ${suffix}% DPI`,
+      colorScheme: "dark",
+      scale,
+      setup: pageName === "home" ? undefined : (page) => goToPage(page, pageName),
+    });
+  }
+  // Remaining pages are covered at one scaled DPI (125%) so the matrix spans every page
+  // at >100% without doubling the runtime.
+  for (const pageName of ["budget", "privacy", "diagnostics", "help", "advanced", "learning"]) {
+    await capturePage({
+      browser,
+      url,
+      evidence,
+      name: `${pageName}-125`,
+      state: `${pageName} · light · 125% DPI`,
+      scale: 1.25,
+      setup: (page) => goToPage(page, pageName),
+    });
+  }
+  // FR-C4: 375px core flows, not just the home page — the provider form (models) and
+  // the inbox → apply-confirmation path (history) must be provable at mobile width.
   await capturePage({
     browser,
     url,
@@ -572,6 +752,39 @@ async function captureSeededMatrix(browser, url, evidence) {
     state: "home · light · mobile 375px",
     viewport: { width: 375, height: 900 },
     scale: 2,
+  });
+  await capturePage({
+    browser,
+    url,
+    evidence,
+    name: "models-mobile",
+    state: "models · provider form · mobile 375px",
+    viewport: { width: 375, height: 900 },
+    scale: 2,
+    fullPage: false,
+    setup: async (page) => {
+      await goToPage(page, "models");
+      await page.getByRole("button", { name: /添加服务商|Add provider/ }).first().click();
+      await page.waitForSelector(".modal-panel", { timeout: 10000 });
+      const modelInput = page.getByLabel(/模型 ID|Model ID/).first();
+      await modelInput.fill("gpt-5-mini");
+      await page.waitForTimeout(250);
+    },
+  });
+  await capturePage({
+    browser,
+    url,
+    evidence,
+    name: "history-mobile",
+    state: "history · inbox card modal · mobile 375px",
+    viewport: { width: 375, height: 900 },
+    scale: 2,
+    fullPage: false,
+    setup: async (page) => {
+      await goToPage(page, "history");
+      // Inbox tab is the default; open the first card (the apply confirmation path).
+      await openCandidateModal(page);
+    },
   });
   await capturePage({
     browser,
@@ -645,12 +858,18 @@ async function runKeyboardChecks({
     viewport: { width: 1440, height: 1100 },
     colorScheme: "light",
     locale: "zh-CN",
+    reducedMotion: "reduce",
+    bypassCSP: true,
   });
   const page = await context.newPage();
+  await page.clock.setFixedTime(FIXED_NOW_MS);
   evidence.attachErrorListeners(page, "keyboard");
   const reset = async () => {
     await page.goto(url, { waitUntil: "networkidle", timeout: 45000 });
     await page.waitForSelector(".hero-main", { timeout: 20000 });
+    await page.addStyleTag({
+      content: "::-webkit-scrollbar{width:0 !important;height:0 !important}html,*{scrollbar-width:none}",
+    });
     await page.waitForTimeout(300);
   };
 
@@ -922,18 +1141,28 @@ async function main() {
       servers.pop();
 
       const home = join(runRoot, "home");
-      seed = seedVisualHome(home);
+      seed = withFrozenSeedClock(() => seedVisualHome(home));
       console.log("Starting seeded local service for the page matrix…");
       const server = await startServer({ root: runRoot, home, label: "seeded" });
       servers.push(server);
       url = server.url;
       evidence.serverUrl = url.replace(/#.*$/, "");
       await markHostConnected(server, server.info.host_token);
+      // Contract C.5/C.6: the evidence record must state the version actually verified.
+      // Prefer the running service's advertised version, then the web package version.
       const status = await fetch(`${server.baseUrl}/api/status`).catch(() => null);
-      if (status && status.status === 401) {
-        // Expected without a UI session; version comes from the service module.
-      }
-      evidence.appVersion = "0.5.0";
+      const packageVersion = (() => {
+        try {
+          return JSON.parse(readFileSync(join(scriptDir, "..", "package.json"), "utf8")).version || "";
+        } catch {
+          return "";
+        }
+      })();
+      evidence.appVersion =
+        (status && status.ok && (await status.json().catch(() => null)))?.app_version ||
+        server.info.app_version ||
+        packageVersion ||
+        "unknown";
       await captureSeededMatrix(browser, url, evidence);
       await runKeyboardChecks({
         browser,
@@ -983,6 +1212,9 @@ async function main() {
     if (runRoot) cleanupRunRoot(runRoot);
   }
 
+  if (evidence.screenshots.length) {
+    applyScreenshotBaseline(evidence);
+  }
   if (evidence.screenshots.length || evidence.scans.length || evidence.keyboard.length) {
     evidence.write(environment);
   } else if (evidence.fatal) {

@@ -161,6 +161,11 @@ def normalize_hook_payload(host: str, payload: dict) -> dict:
         "workspace": payload.get("workspace") or cwd,
         "end_reason": payload.get("end_reason") or payload.get("reason") or "completed",
         "user_turns": payload.get("user_turns"),
+        # Optional abnormal-exit hints forwarded to the conservative crash mapping.
+        "exit_code": payload.get("exit_code"),
+        "crash": payload.get("crash"),
+        "ended_at": payload.get("ended_at") or payload.get("session_end_at"),
+        "started_at": payload.get("started_at"),
     }
     return {key: value for key, value in normalized.items() if value is not None}
 
@@ -287,7 +292,9 @@ def run_host(
         end_reason = end_reason_from_exit(code)
         time.sleep(0.3)  # allow a SessionEnd hook to post before we close the server
         try:
-            service.ingest_latest_for_host(kind, end_reason=end_reason)
+            # The wrapper knows the real exit code; signals.crash is derived from it
+            # conservatively (see session_import.crash_from_exit).
+            service.ingest_latest_for_host(kind, end_reason=end_reason, exit_code=code)
         except Exception as exc:
             service.store.append_log("host_exit_ingest_failed", host=kind, error=str(exc))
         service.host_disconnect(kind)

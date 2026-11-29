@@ -11,6 +11,12 @@ The Windows 10/11 x64 desktop shell for harness2-morphd. It is **not** a second 
   that do not need an interactive TTY.
 - `--config-only` opens a temporary configuration UI; no tray, no automatic learning, and it
   exits when the window closes.
+- `--data-dir <path>` sets the data directory; `--portable` keeps data next to the exe in
+  `morphd-data` (true carry-along). Precedence: `--data-dir` > `--portable` > `MORPHD_HOME` >
+  `%USERPROFILE%\.morphd`. The portable exe runs from any directory (including removable
+  disks) without admin rights, registry writes or system-directory writes; deleting the exe
+  plus its data directory is the uninstall (host registrations are still restored exactly by
+  `uninstall`).
 - Closing the window hides to tray by default (configurable to exit the UI). It never closes
   the host. “Stop learning and exit” asks for confirmation, writes the runtime stop marker,
   and leaves the host running.
@@ -33,7 +39,10 @@ npm run dist -- --win --x64
 ```
 
 For development, set `MORPHD_ENGINE_BIN` to a built engine or install the platform package.
-The release pipeline copies `dist/morphd-engine.exe` together with its `SHA256SUMS` into
-`resources/resources/engine/`, and the packaged shell verifies the checksum before launching
-it. The current release pipeline produces **unsigned** NSIS and portable installers;
-Authenticode signing, SmartScreen reputation and signed updates remain pending.
+The release pipeline copies `dist/morphd-engine.exe` together with its `SHA256SUMS` into the
+bundled engine resource directory, and the packaged shell verifies the checksum before
+launching it. v0.6 packaging: **portable `harness2-morphd-portable.exe` is the required
+artifact; NSIS `harness2-morphd-setup.exe` is optional** (the shared release script skips NSIS
+with `-PortableOnly`, and `verify_release.ps1` fails when the portable artifact is missing).
+Current artifacts are **unsigned** unless Authenticode certificate secrets are configured;
+signing, SmartScreen reputation and signed updates remain pending.

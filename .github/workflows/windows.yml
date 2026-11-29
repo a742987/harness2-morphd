@@ -9,13 +9,26 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Contract C.5 requires Python 3.12/3.13 and Node 20/22/24 coverage with every listed
+  # stage blocking. The full blocking suite (incl. the visual matrix and the packaging
+  # smoke) runs on the primary pair Python 3.12 + Node 20; the remaining matrix cells run
+  # a reduced smoke (engine, consumer lint/tests, JS unit tests, Electron security tests)
+  # so CI stays tractable. This compromise is documented in docs/prd-mapping.md (C.5 row);
+  # the integrator may promote more cells to full runs later.
   test:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+        node-version: ["20", "22", "24"]
+    env:
+      MORPHD_FULL_SUITE: ${{ matrix.python-version == '3.12' && matrix.node-version == '20' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
       - name: Install Python dependencies
         run: python -m pip install -e ".[dev,tray,build]"
       - name: Python lint
@@ -26,9 +39,11 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_vendor.ps1
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node-version }}
       - name: Web install
         run: npm --prefix consumer/web ci
+      - name: Web design lint (three-color/radius tokens + tsc; C.5 消费层)
+        run: npm --prefix consumer/web run lint
       - name: Web build
         run: npm --prefix consumer/web run build
       - name: Web tests
@@ -45,3 +60,21 @@ jobs:
         run: |
           npm --prefix consumer/electron run build
           npm --prefix consumer/electron test
+      # C.5 blocking 视觉 stage: evidence capture + axe/keyboard/console gates via
+      # Playwright + installed Edge on the windows runner (no pixel baseline-diff yet —
+      # tracked in docs/verification.md n/a register).
+      - name: Visual / a11y / keyboard matrix
+        if: env.MORPHD_FULL_SUITE == '1'
+        run: npm run web:visual
+      # C.5 blocking 打包 stage smoke: the full release pipeline (engine PyInstaller
+      # binary via engine:build, platform package via package:win, npm tarballs, Electron
+      # dist with portable required / NSIS optional, SBOM, signing status, checksums —
+      # skipping the nested test run this job already performed) followed by
+      # verify_release with the documented unsigned allowance. verify_release also gates
+      # that harness2-morphd-portable.exe exists.
+      - name: Packaging smoke (release pipeline, tests skipped)
+        if: env.MORPHD_FULL_SUITE == '1'
+        run: npm run release -- -SkipTests
+      - name: Verify release artifacts (unsigned)
+        if: env.MORPHD_FULL_SUITE == '1'
+        run: npm run verify:release

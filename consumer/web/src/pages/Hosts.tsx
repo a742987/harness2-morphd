@@ -7,6 +7,7 @@ import {
   CopyButton,
   EmptyState,
   ErrorBanner,
+  ExternalLink,
   Field,
   InfoNote,
   Input,
@@ -24,6 +25,33 @@ const HOST_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
 };
+
+// §4.4: when a host is missing the ONLY remedy is an official install link (guidance
+// only, never auto-run). Domains are limited to the Electron ALLOWED_EXTERNAL whitelist
+// (github.com hosts the official install/release docs for all three runtimes).
+const HOST_INSTALL_LINKS: { host: string; label: string; zh: string; en: string; url: string }[] = [
+  {
+    host: "dsh",
+    label: "dsh",
+    zh: "安装 dsh",
+    en: "Install dsh",
+    url: "https://github.com/deepseek-ai/dsh",
+  },
+  {
+    host: "claude-code",
+    label: "Claude Code",
+    zh: "安装 Claude Code",
+    en: "Install Claude Code",
+    url: "https://github.com/anthropics/claude-code",
+  },
+  {
+    host: "codex",
+    label: "Codex",
+    zh: "安装 Codex",
+    en: "Install Codex",
+    url: "https://github.com/openai/codex",
+  },
+];
 
 const STATUS_COPY: Record<string, { zh: string; en: string }> = {
   adapt: { zh: "可适配", en: "Ready" },
@@ -99,7 +127,7 @@ export function Hosts() {
 
   const discover = () => run(async () => {
     await api.discoverHosts();
-  }, "已重新检查本机 Harness", "Re-scanned local Harnesses");
+  }, "已重新检查本机的 Agent 工具", "Re-scanned local agent tools");
 
   const adapt = (candidate: HostCandidate) => run(async () => {
     await api.adaptHost({ candidate, project_root: projectRoot || undefined });
@@ -244,9 +272,17 @@ export function Hosts() {
                     </span>
                   </div>
                 </div>
+                {!host.connected ? (
+                  <p className="disabled-note">
+                    {l(
+                      "宿主未在 harness2-morphd 下运行；自动触发不可用（本次会话不会被学习）。",
+                      "Host is not running under harness2-morphd; automatic triggering is unavailable (this session will not be learned).",
+                    )}
+                  </p>
+                ) : null}
                 <div className="row">
                   <Button size="sm" variant="ghost" icon="undo" onClick={() => setRestore(host.host)}>
-                    {l("恢复原始 harness", "Restore original harness")}
+                    {l("恢复最初的工作方式", "Restore original files")}
                   </Button>
                   <Button size="sm" variant="ghost" icon="trash" onClick={() => setUninstall(host.host)}>
                     {l("移除适配", "Remove integration")}
@@ -259,7 +295,7 @@ export function Hosts() {
       </Section>
 
       <Section
-        title={l("发现的 Harness", "Discovered Harnesses")}
+        title={l("发现的 Agent 工具", "Discovered agent tools")}
         subtitle={l("发现后先由你确认；不会静默修改宿主配置。", "Nothing is modified until you confirm.")}
         actions={
           <Button size="sm" variant="ghost" icon="refresh" onClick={discover} loading={busy}>
@@ -268,10 +304,22 @@ export function Hosts() {
         }
       >
         {candidates.length === 0 ? (
-          <EmptyState icon="terminal" title={l("没有发现可适配的宿主", "No adaptable host found")}>
+          <EmptyState
+            icon="terminal"
+            title={l("没有发现可适配的 Agent 工具", "No adaptable agent tool found")}
+            action={
+              <div className="row">
+                {HOST_INSTALL_LINKS.map((item) => (
+                  <ExternalLink key={item.host} href={item.url}>
+                    {l(item.zh, item.en)}
+                  </ExternalLink>
+                ))}
+              </div>
+            }
+          >
             {l(
-              "确认宿主已安装并在 PATH 中；或使用“手动指定文件夹”。harness2-morphd 不会自动安装或升级宿主。",
-              "Make sure the host is installed and on PATH, or choose a folder manually. harness2-morphd never installs or upgrades the host.",
+              "确认宿主已安装并在 PATH 中；或使用“手动指定文件夹”。harness2-morphd 不会自动安装或升级宿主——如果尚未安装，请从上面的官方入口自行安装。",
+              "Make sure the host is installed and on PATH, or choose a folder manually. harness2-morphd never installs or upgrades a host — if it is missing, install it yourself from the official entry points above.",
             )}
           </EmptyState>
         ) : (
@@ -483,7 +531,7 @@ export function Hosts() {
 
       {manualOpen ? (
         <Modal
-          title={l("手动指定 Harness", "Choose a Harness manually")}
+          title={l("手动指定 Agent 工具", "Choose an agent tool manually")}
           onClose={() => setManualOpen(false)}
           footer={
             <>
@@ -694,12 +742,12 @@ export function Hosts() {
 
       {restore ? (
         <ConfirmDialog
-          title={l("恢复原始 harness？", "Restore the original harness?")}
+          title={l("恢复最初的工作方式？", "Restore the original agent files?")}
           confirmLabel={l("恢复并标记已撤销", "Restore and mark reverted")}
           onConfirm={() => run(async () => {
             await api.restoreOriginal(restore, projectRoot || undefined);
             setRestore(null);
-          }, "已恢复到最初的 harness 快照", "Restored the earliest harness snapshot")}
+          }, "已恢复到最初的工作方式版本", "Restored the earliest agent-files version")}
           onClose={() => setRestore(null)}
           danger
           busy={busy}

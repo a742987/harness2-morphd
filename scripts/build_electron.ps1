@@ -1,10 +1,14 @@
 [CmdletBinding()]
 param(
     [string]$ElectronMirror = "",
-    [string]$BuilderMirror = ""
+    [string]$BuilderMirror = "",
+    # PRD v0.6: the install-free portable exe is the required desktop artifact;
+    # the NSIS installer is optional. -PortableOnly skips NSIS entirely.
+    [switch]$PortableOnly
 )
 
 $ErrorActionPreference = "Stop"
+. "$PSScriptRoot\hash_utils.ps1"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -16,7 +20,9 @@ $resourceEngine = Join-Path $root "consumer\electron\resources\engine"
 New-Item -ItemType Directory -Force -Path $resourceEngine | Out-Null
 $resourceBinary = Join-Path $resourceEngine "morphd-engine.exe"
 Copy-Item $engine $resourceBinary -Force
-$engineHash = (Get-FileHash -Path $resourceBinary -Algorithm SHA256).Hash.ToLowerInvariant()
+# .NET-based hash (Get-Sha256Hex) — no dependency on the Microsoft.PowerShell.Utility
+# module, which can be absent in constrained environments.
+$engineHash = Get-Sha256Hex -Path $resourceBinary
 Set-Content -Path (Join-Path $resourceEngine "SHA256SUMS") -Value "$engineHash  morphd-engine.exe" -Encoding ascii
 
 $release = Join-Path $root "consumer\electron\release"
@@ -38,21 +44,26 @@ if ($BuilderMirror) { $env:ELECTRON_BUILDER_BINARIES_MIRROR = $BuilderMirror }
 
 Push-Location (Join-Path $root "consumer\electron")
 try {
-    & npm.cmd run dist -- --win --x64 --publish never
+    $targetArgs = @("--win", "--x64", "--publish", "never")
+    if ($PortableOnly) { $targetArgs = @("--win", "portable", "--x64", "--publish", "never") }
+    & npm.cmd run dist -- @targetArgs
     if ($LASTEXITCODE -ne 0) { throw "electron-builder failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location
 }
 
+# PRD v0.6 / FR-C15: harness2-morphd-portable.exe is REQUIRED; the NSIS
+# installer (harness2-morphd-setup.exe) is optional and only reported when present.
 $installers = @(Get-ChildItem $release -File -Filter "*.exe")
-if ($installers.Count -lt 2) {
-    throw "Expected NSIS and portable installers, found $($installers.Count) .exe files in $release."
+$portable = $installers | Where-Object { $_.Name -eq "harness2-morphd-portable.exe" }
+if (-not $portable) {
+    throw "The required portable artifact harness2-morphd-portable.exe was not produced in $release."
 }
-if (-not ($installers | Where-Object { $_.Name -match 'Setup' })) {
-    throw "The NSIS installer was not produced in $release."
-}
-if (-not ($installers | Where-Object { $_.Name -notmatch 'Setup' })) {
-    throw "The portable installer was not produced in $release."
+$nsis = $installers | Where-Object { $_.Name -eq "harness2-morphd-setup.exe" }
+if ($nsis) {
+    Write-Host "optional NSIS installer present: $($nsis.Name)"
+} else {
+    Write-Host "NSIS installer not built (optional per PRD v0.6)."
 }
 $installers | ForEach-Object {
     $size = [math]::Round($_.Length / 1MB, 1)

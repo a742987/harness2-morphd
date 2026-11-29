@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 import { api, ApiError } from "../api";
+import { providerTestCapUsd } from "../pricing";
 import { useL, useLang } from "../i18n";
 import { useApp } from "../state";
 import type { Provider, ProviderTestResult } from "../types";
-import { Button, ErrorBanner, ExternalLink, Field, InfoNote, Input, Select, Toggle } from "./UI";
+import { Badge, Button, ErrorBanner, ExternalLink, Field, InfoNote, Input, Select, Toggle } from "./UI";
 
 interface FormState {
   label: string;
@@ -133,7 +134,12 @@ export function ProviderForm({
     setTesting(true);
     setError(null);
     try {
-      const next = await api.testProvider(existing?.id || null, payload());
+      // Contract C.4.3: POST /api/providers/{id}/test carries the temporary key as
+      // `temporary_key` (server accepts both spellings). The key is never persisted
+      // before save; the saved config uses `api_key`.
+      const { api_key: temporaryKey, ...config } = payload();
+      const testPayload = temporaryKey ? { ...config, temporary_key: temporaryKey } : config;
+      const next = await api.testProvider(existing?.id || null, testPayload);
       setResult(next);
     } catch (caught) {
       const apiError = app.handleError(caught);
@@ -428,11 +434,23 @@ export function ProviderForm({
             </strong>
             <p className="sub">
               {l(
-                `延迟约 ${result.latency_ms} ms；测试花费约 ${result.estimated_cost_usd} 美元。`,
-                `Latency ~${result.latency_ms} ms; test cost ~$${result.estimated_cost_usd}.`,
+                `延迟约 ${result.latency_ms} ms；测试花费约 ${result.estimated_cost_usd} 美元${
+                  result.budget_cap_usd != null ? `（上限 ${result.budget_cap_usd}）` : ""
+                }。`,
+                `Latency ~${result.latency_ms} ms; test cost ~$${result.estimated_cost_usd}${
+                  result.budget_cap_usd != null ? ` (cap $${result.budget_cap_usd})` : ""
+                }.`,
               )}
             </p>
           </InfoNote>
+          {result.recursion_ok === false ? (
+            <Badge variant="dashed">
+              {l("不适合递归（仅可用于判分/展示）", "Not suitable for recursion (judge/display only)")}
+            </Badge>
+          ) : null}
+          <p className="small">
+            {l("JSON 补丁模式", "JSON patch mode")}: {String(result.json_mode_possible)}
+          </p>
           <ul className="step-list">
             {result.steps.map((step) => (
               <li key={step.name} className={step.ok ? "step-ok" : "step-bad"}>
@@ -452,6 +470,13 @@ export function ProviderForm({
         <Button variant="secondary" onClick={test} loading={testing} icon="wifi">
           {l("测试连接（先测试后保存）", "Test connection (before saving)")}
         </Button>
+        {/* PRD §9 / contract: show the tiny test budget cap BEFORE the test runs. */}
+        <span className="small">
+          {l(
+            `测试花费上限 ≤ ${providerTestCapUsd(app.settings?.budget.per_job_usd)} 美元`,
+            `Test cost cap ≤ $${providerTestCapUsd(app.settings?.budget.per_job_usd)}`,
+          )}
+        </span>
         <Button onClick={save} loading={busy} icon="check">
           {existing ? l("保存修改", "Save changes") : l("保存服务商", "Save provider")}
         </Button>

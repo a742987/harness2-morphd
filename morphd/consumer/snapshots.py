@@ -106,6 +106,14 @@ class SnapshotManager:
         return manifest
 
     def restore(self, manifest: dict, *, expected_hashes: dict[str, str] | None = None) -> list[str]:
+        # C.4.4: restore shares the apply critical-section lock so a concurrent
+        # apply/revert cannot interleave with snapshot restoration.
+        with self.store.lock("harness-apply"):
+            return self._restore_locked(manifest, expected_hashes=expected_hashes)
+
+    def _restore_locked(
+        self, manifest: dict, *, expected_hashes: dict[str, str] | None = None
+    ) -> list[str]:
         restored = []
         for entry in manifest.get("entries", []):
             target = Path(str(entry.get("path")))

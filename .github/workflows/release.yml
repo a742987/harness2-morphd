@@ -51,6 +51,14 @@ jobs:
           if ($consumerInit -notmatch 'APP_VERSION = "([^"]+)"' -or $Matches[1] -ne $version) {
             throw "Version mismatch: morphd/consumer/__init__.py does not declare $version."
           }
+          $engineInit = Get-Content morphd/__init__.py -Raw
+          if ($engineInit -notmatch '__version__ = "([^"]+)"' -or $Matches[1] -ne $version) {
+            throw "Version mismatch: morphd/__init__.py does not declare $version."
+          }
+          $cliSource = Get-Content packages/cli/src/index.ts -Raw
+          if ($cliSource -notmatch 'const VERSION = "([^"]+)"' -or $Matches[1] -ne $version) {
+            throw "Version mismatch: packages/cli/src/index.ts does not declare $version."
+          }
 
       - uses: actions/setup-python@v5
         with:
@@ -177,7 +185,11 @@ jobs:
           # downloaded assets can be verified without recreating electron/.
           $flat = Join-Path $env:RUNNER_TEMP "SHA256SUMS-windows.txt"
           $lines = foreach ($file in $files) {
-            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            # .NET SHA256 directly — independent of the Utility module's Get-FileHash.
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $stream = [System.IO.File]::OpenRead($file.FullName)
+            try { $bytes = $sha.ComputeHash($stream) } finally { $stream.Dispose(); $sha.Dispose() }
+            $hash = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
             "$hash  $($file.Name)"
           }
           [System.IO.File]::WriteAllLines($flat, @($lines), [System.Text.Encoding]::ASCII)

@@ -122,6 +122,9 @@ class BYOKUpstreamProposer:
                     label,
                     system=system,
                     timeout=float(timeout or 1800),
+                    # C.3.9 line 393: forward the session-level retry budget like upstream;
+                    # None means the caller did not override our default attempts.
+                    max_attempts=self.attempts if max_attempts is None else int(max_attempts),
                 )
                 if not result.get("ok"):
                     raise self._error(

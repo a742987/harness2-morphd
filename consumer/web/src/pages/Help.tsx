@@ -11,6 +11,14 @@ const KEY_HELP = [
   { label: "Ollama", url: "https://ollama.com" },
 ];
 
+// §4.4: the only remedy for a missing host is an official install link (guidance only,
+// never auto-run). Domains are restricted to the Electron ALLOWED_EXTERNAL whitelist.
+const HOST_INSTALL_LINKS = [
+  { zh: "安装 dsh", en: "Install dsh", url: "https://github.com/a742987/harness2-morphd/releases" },
+  { zh: "Claude Code", en: "Claude Code", url: "https://github.com/anthropics/claude-code" },
+  { zh: "Codex", en: "Codex", url: "https://github.com/openai/codex" },
+];
+
 const GLOSSARY = [
   { name: "harness", zh: "Agent 的工作方式：提示、技能和脚本。harness2-morphd 会尝试改进这些文件。", en: "How the agent works: instructions, skills, and scripts. harness2-morphd tries to improve these files." },
   { name: "candidate", zh: "一条改进建议。只有你点击“应用”后才会写入真实文件。", en: "An improvement suggestion. Nothing is written until you choose Apply." },
@@ -55,13 +63,31 @@ export function Help() {
         <div className="stack">
           <div className="grid-2">
             <div className="fact">
-              <strong>{l("NPM 一键安装", "One-command NPM install")}</strong>
+              <strong>{l("NPM 一键安装（主入口）", "One-command NPM install (primary)")}</strong>
               <span className="mono small wrap-anywhere">npx @harness2-morphd/cli@latest setup</span>
               <span className="sub">{l("需要 Node >= 20；不留下全局包，不需要 Python 或编译器。", "Needs Node >= 20; leaves no global package and needs no Python or compiler.")}</span>
             </div>
+            {/* PRD v0.6 §4.3 / FR-C15: the install-free portable exe is the PRIMARY desktop artifact; NSIS is optional. */}
             <div className="fact">
-              <strong>{l("Windows 桌面安装", "Windows desktop install")}</strong>
-              <span className="sub">{l("双击 harness2-morphd-setup.exe；每用户安装，不要求管理员权限。", "Run harness2-morphd-setup.exe; per-user install without administrator rights.")}</span>
+              <strong>{l("Windows 便携版（免安装，主桌面入口）", "Windows portable (install-free, primary desktop entry)")}</strong>
+              <span className="mono small wrap-anywhere">harness2-morphd-portable.exe</span>
+              <span className="sub">
+                {l(
+                  "双击即用，可从任意目录运行（含 U 盘）；不写系统目录、不要求管理员权限。数据默认写 %USERPROFILE%\\.morphd，可用 MORPHD_HOME 或启动参数 --data-dir/--portable 指到 exe 同目录随身使用。",
+                  "Double-click to run from any folder (including a USB drive); it writes no system folders and needs no admin. Data defaults to %USERPROFILE%\\.morphd, or point MORPHD_HOME / a --data-dir (or --portable) launch argument at the exe's own folder to carry it anywhere.",
+                )}
+              </span>
+              <span className="sub">
+                {l(
+                  "删除 exe 与数据目录即完成卸载；如需恢复宿主注册，运行 uninstall 命令精确还原配置。",
+                  "Deleting the exe and the data folder completes the uninstall; to restore host registration, run the uninstall command for a precise revert.",
+                )}
+              </span>
+            </div>
+            <div className="fact">
+              <strong>{l("NSIS 安装版（可选）", "NSIS installer (optional)")}</strong>
+              <span className="mono small wrap-anywhere">harness2-morphd-setup.exe</span>
+              <span className="sub">{l("可选的每用户图形安装向导；与便携版共用引擎、配置与数据目录，不要求管理员权限。", "An optional per-user GUI wizard; it shares the same engine, config, and data directory as the portable build and needs no administrator rights.")}</span>
             </div>
           </div>
           <div className="grid-2">
@@ -140,7 +166,7 @@ export function Help() {
         <ol className="step-list">
           <li><span className="badge badge-outline">1</span><span>{l("在“历史”中找到已应用的建议，点击撤销，1 分钟内恢复应用前文件。", "In History, open an applied suggestion and revert; the pre-apply files return within a minute.")}</span></li>
           <li><span className="badge badge-outline">2</span><span>{l("如果文件被你手动改过，harness2-morphd 会停止撤销并提示冲突，而不是覆盖。", "If you edited a file manually, harness2-morphd stops instead of overwriting it.")}</span></li>
-          <li><span className="badge badge-outline">3</span><span>{l("要回到最初状态，在“宿主”页使用“恢复原始 harness”。", "To return to the earliest state, use Restore original harness on Hosts.")}</span></li>
+          <li><span className="badge badge-outline">3</span><span>{l("要回到最初状态，在“宿主”页使用“恢复最初的工作方式”。", "To return to the earliest state, use Restore original files on Hosts.")}</span></li>
         </ol>
       </Section>
 
@@ -159,8 +185,17 @@ export function Help() {
                 <td>{l("重新打开宿主，再从宿主菜单/启动地址打开 harness2-morphd；这是生命周期绑定，不是网络问题。", "Reopen the host and launch morphd again. This is lifecycle binding, not a network issue.")}</td>
               </tr>
               <tr>
-                <td>{l("没有找到 Harness", "No Harness found")}</td>
-                <td>{l("在宿主页手动选择安装目录；harness2-morphd 不会扫描全盘，也不会自动安装宿主。", "Choose the install folder on Hosts. harness2-morphd never scans the whole disk or installs a host.")}</td>
+                <td>{l("没有找到 Agent 工具", "No agent tool found")}</td>
+                <td>
+                  <div className="stack-sm">
+                    <span>{l("在宿主页手动选择安装目录；harness2-morphd 不会扫描全盘，也不会自动安装宿主。", "Choose the install folder on Hosts. harness2-morphd never scans the whole disk or installs a host.")}</span>
+                    <div className="row">
+                      {HOST_INSTALL_LINKS.map((item) => (
+                        <ExternalLink key={item.url} href={item.url}>{l(item.zh, item.en)}</ExternalLink>
+                      ))}
+                    </div>
+                  </div>
+                </td>
               </tr>
               <tr>
                 <td>{l("模型 Key 无效", "Invalid model key")}</td>
@@ -224,11 +259,11 @@ export function Help() {
           <div className="stack-sm">
             <span className="small strong">harness2-morphd</span>
             <span className="sub">{l("本地优先的 Agent 工作方式自动优化。", "Local-first automatic improvement of how your agent works.")}</span>
-            <Badge variant="accent">{app.status?.app_version || "0.5.0"}</Badge>
+            <Badge variant="accent">{app.status?.app_version || "0.6.0"}</Badge>
           </div>
           <div className="stack-sm">
             <span className="small strong">{l("视觉", "Visual")}</span>
-            <span className="sub">{l("仅 NVIDIA 绿 #76B900、纯白、纯黑；无灰、无渐变、无半透明；圆角 4/6/8/10px。", "Only NVIDIA green #76B900, pure white, pure black; no grey, gradients, or transparency; radii 4/6/8/10.")}</span>
+            <span className="sub">{l("仅绿色 #76B900、纯白、纯黑；无灰、无渐变、无半透明；圆角 4/6/8/10px。", "Green #76B900 only, pure white, pure black; no grey, gradients, or transparency; radii 4/6/8/10px.")}</span>
           </div>
         </div>
         <InfoNote icon="shield">

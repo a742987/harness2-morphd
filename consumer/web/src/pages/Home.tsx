@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { api } from "../api";
 import { CandidateCard, CandidateDetailModal, candidateStateLabel } from "../components/Candidate";
+import { isSuppressedFromInbox } from "../inbox";
 import {
   Badge,
   Button,
@@ -25,6 +26,17 @@ const TRUST_LABELS: Record<string, { zh: string; en: string }> = {
   advisor: { zh: "顾问", en: "Advisor" },
   assistant: { zh: "助手", en: "Assistant" },
   autopilot: { zh: "自动驾驶", en: "Autopilot" },
+};
+
+const APPETITE_LABELS: Record<string, { zh: string; en: string; limitZh: string; limitEn: string }> = {
+  conservative: {
+    zh: "保守",
+    en: "Conservative",
+    limitZh: "只动现有说明书",
+    limitEn: "Only the existing instruction file",
+  },
+  balanced: { zh: "均衡", en: "Balanced", limitZh: "最多 3 个文件", limitEn: "Up to 3 files" },
+  bold: { zh: "大胆", en: "Bold", limitZh: "最多 10 个文件", limitEn: "Up to 10 files" },
 };
 
 const SESSION_STATUS: Record<string, { zh: string; en: string }> = {
@@ -109,7 +121,11 @@ export function Home() {
   const currentCandidates = currentProject
     ? visibleCandidates.filter((candidate) => candidate.project_id === currentProject.id)
     : visibleCandidates;
-  const inbox = currentCandidates.filter((candidate) => candidate.state === "needs_apply");
+  // FR-C13: kinds/projects the user muted are suppressed by the engine; hide them
+  // from the primary inbox defensively so nothing flashes through between refreshes.
+  const inbox = currentCandidates.filter(
+    (candidate) => candidate.state === "needs_apply" && !isSuppressedFromInbox(candidate, app.status?.feedback),
+  );
 
   const last7 = useMemo(() => {
     const days: { key: string; label: string; sessions: number; problems: number; cost: number }[] = [];
@@ -177,7 +193,7 @@ export function Home() {
     try {
       const result = await api.resume();
       await app.refreshAll(true);
-      const skipped = Number((result as { state?: { last_vacation_skipped?: number } }).state?.last_vacation_skipped || 0);
+      const skipped = api.vacationSkipped(result);
       app.toast(
         "ok",
         skipped > 0 ? `自动学习已恢复；休假期间未分析 ${skipped} 次会话` : "自动学习已恢复",
@@ -277,6 +293,20 @@ export function Home() {
     }
   };
 
+  // §7.3 requires the quiet-hours explanation; the engine marks candidates with
+  // presentation_reason "quiet_hours", and the configured window is local data.
+  const inQuietHours = (() => {
+    const window = app.settings?.cadence.quiet_hours;
+    if (!window) return false;
+    const now = new Date();
+    const minutes = now.getHours() * 60 + now.getMinutes();
+    const [start, end] = window.map((value) => {
+      const [hour, minute] = value.split(":").map(Number);
+      return (hour || 0) * 60 + (minute || 0);
+    });
+    return start === end ? false : start < end ? minutes >= start && minutes < end : minutes >= start || minutes < end;
+  })();
+
   const why = () => {
     const reasons: string[] = [];
     if (!app.status?.hosts.length) reasons.push(l("还没有适配宿主。", "No host is adapted."));
@@ -285,6 +315,19 @@ export function Home() {
     if (learning?.vacation) reasons.push(l("正在休假。", "Vacation mode is on."));
     if (!app.settings?.enabled) reasons.push(l("自动学习开关已关闭。", "The automatic learning switch is off."));
     if (budget?.blocked) reasons.push(l("本月预算已用完。", "This month's budget is exhausted."));
+    if (inQuietHours || app.candidates.some((item) => item.presentation_reason === "quiet_hours")) {
+      const range = (app.settings?.cadence.quiet_hours || []).join("–") || l("默认 22:00–08:00", "the default 22:00–08:00");
+      reasons.push(l(
+        `现在是静默时段（${range}）：分析照常进行，但建议只进待看不主动展示。`,
+        `It is quiet hours (${range}): analysis runs, but suggestions wait in the inbox.`,
+      ));
+    }
+    if (app.candidates.some((item) => item.safety && item.safety.ok === false)) {
+      reasons.push(l(
+        "最近的建议未通过安全检查被拒绝（零写入）；到历史页可查看拒绝原因。",
+        "Recent candidates failed the safety scan and were rejected with zero writes; open History for the reasons.",
+      ));
+    }
     if (app.status?.learning.focus) reasons.push(l("会话进行中：专注模式不展示建议。", "A session is active: focus mode hides suggestions."));
     if (app.sessions.every((session) => session.status === "noop")) reasons.push(l("最近会话没有需要改进的信号，零成本跳过。", "Recent sessions had no learning signal and were skipped at zero cost."));
     if (app.candidates.length === 0 && reasons.length === 0) reasons.push(l("还没有可展示的建议；harness2-morphd 不会为了凑数而分析。", "No suggestions to show; harness2-morphd does not analyze just to fill space."));
@@ -321,8 +364,8 @@ export function Home() {
         <Section
           title={l("调整建议频率", "Tune suggestion frequency")}
           subtitle={l(
-            "最近有建议被连续忽略。告诉我们原因，之后会恢复正常展示；你也可以随时改回来。",
-            "Some suggestions were ignored repeatedly. Tell us why and normal delivery resumes; you can change this at any time.",
+            "最近的连续忽略或“没用”反馈说明这类建议帮助不大。告诉我们原因，之后会恢复正常展示；你也可以随时改回来。",
+            "Repeated ignores or “not useful” feedback suggest these are not helping. Tell us why and normal delivery resumes; you can change this at any time.",
           )}
         >
           <div className="stack">
@@ -335,10 +378,15 @@ export function Home() {
                       {project?.root || prompt.project_id || l("默认项目", "Default project")}
                     </span>
                     <span className="sub">
-                      {l(
-                        `连续忽略 ${prompt.counts.ignore || 0} 次；想怎样调整？`,
-                        `Ignored ${prompt.counts.ignore || 0} times in a row. How should this be adjusted?`,
-                      )}
+                      {prompt.trigger === "not_useful"
+                        ? l(
+                            "最近有 2 条反馈为“没用”；想怎样调整？",
+                            "The last 2 suggestions were marked not useful. How should this be adjusted?",
+                          )
+                        : l(
+                            `这条建议被连续忽略 ${prompt.counts.ignore || 0} 次；想怎样调整？`,
+                            `This kind of suggestion was ignored ${prompt.counts.ignore || 0} times in a row. How should this be adjusted?`,
+                          )}
                     </span>
                   </div>
                   <div className="row">
@@ -483,9 +531,22 @@ export function Home() {
           </Card>
           <Card>
             <div className="spread">
-              <span className="small strong">{l("信任等级", "Trust")}</span>
-              <Badge variant="accent">{TRUST_LABELS[app.settings?.trust_level || "advisor"]?.[lang] || app.settings?.trust_level}</Badge>
+              <span className="small strong">{l("信任与幅度", "Trust & appetite")}</span>
+              <div className="row">
+                <Badge variant="accent">{TRUST_LABELS[app.settings?.trust_level || "advisor"]?.[lang] || app.settings?.trust_level}</Badge>
+                <Badge variant="outline">
+                  {APPETITE_LABELS[app.settings?.change_appetite || "conservative"]?.[lang] ||
+                    app.settings?.change_appetite ||
+                    l("保守", "Conservative")}
+                </Badge>
+              </div>
             </div>
+            <p className="sub">
+              {(() => {
+                const appetite = APPETITE_LABELS[app.settings?.change_appetite || "conservative"];
+                return appetite ? l(appetite.limitZh, appetite.limitEn) : "";
+              })()}
+            </p>
             <p className="sub mt-8">
               {app.settings?.trust_level === "observer"
                 ? l("只看不改。", "Observe only.")
@@ -602,25 +663,27 @@ export function Home() {
                 <span key={day.key}>{day.label}</span>
               ))}
             </div>
-            <table className="sr-only">
-              <caption>{l("最近 7 天问题信号", "Problem signals in the last 7 days")}</caption>
-              <thead>
-                <tr>
-                  <th>{l("日期", "Date")}</th>
-                  <th>{l("会话", "Sessions")}</th>
-                  <th>{l("问题信号", "Signals")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {last7.map((day) => (
-                  <tr key={day.key}>
-                    <td>{day.key}</td>
-                    <td>{day.sessions}</td>
-                    <td>{day.problems}</td>
+            <div className="sr-only">
+              <table>
+                <caption>{l("最近 7 天问题信号", "Problem signals in the last 7 days")}</caption>
+                <thead>
+                  <tr>
+                    <th>{l("日期", "Date")}</th>
+                    <th>{l("会话", "Sessions")}</th>
+                    <th>{l("问题信号", "Signals")}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {last7.map((day) => (
+                    <tr key={day.key}>
+                      <td>{day.key}</td>
+                      <td>{day.sessions}</td>
+                      <td>{day.problems}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </Section>
       </div>

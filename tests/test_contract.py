@@ -63,14 +63,16 @@ def test_hidden_terms_only_high_signal(add_task, task_store):
             {"type": "file_contains", "path": "hello.txt", "text": "hello"},
             {"type": "file_contains", "path": "hello.txt", "text": "answer-42", "hidden": True},
             {"type": "file_sha256", "path": "x", "sha256": "a" * 64},
-            {"type": "json_equals", "path": "x.json", "pointer": "/k", "value": "secret"},
+            # C.3.1 high-signal filter: json_equals strings count as hidden answers only at
+            # 8+ characters, so the value here is a high-signal one.
+            {"type": "json_equals", "path": "x.json", "pointer": "/k", "value": "topsecret"},
         ],
     )
     terms = task_store.get(ref).hidden_terms()
     assert "hello" not in terms
     assert "answer-42" in terms
     assert "a" * 64 in terms
-    assert "secret" in terms
+    assert "topsecret" in terms
 
 
 def test_split_must_cover_every_task(add_task, task_store):

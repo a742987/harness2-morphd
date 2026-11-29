@@ -4,9 +4,41 @@
 
 ## 3 分钟上手
 
-1. **宿主**：打开 harness2-morphd → 宿主页，确认自动发现结果，选择项目文件夹并适配。找不到时选择安装目录/可执行文件；错误目录不会写入重试。
-2. **模型**：模型页添加服务商（OpenAI/Anthropic/Gemini/DeepSeek/OpenRouter/Ollama/自定义 OpenAI-compatible），确认数据政策，粘贴 Key，先测试连接，再保存。选择递归/合成模型。
-3. **学习**：保持默认“顾问 + 保守”，确认月度/单会话/单次预算与保留期限。正常使用 Agent。
+1. **安装**：在终端运行 `npx @harness2-morphd/cli@latest setup`（需要 Node >=20，不需要管理员权限，也不会全局安装）；没有 Node 时双击便携版 `harness2-morphd-portable.exe`，流程相同。`setup` 会先发现本机宿主，并在适配**前**请求确认（终端交互 y/N；非交互加 `--yes`；没有终端时打开界面确认）——确认内容说明将备份并修改哪个文件、如何撤销。
+2. **宿主**：打开 harness2-morphd → 宿主页，确认自动发现结果，选择项目文件夹并适配。找不到时选择安装目录/可执行文件；错误目录不会写入重试。
+3. **模型**：模型页添加服务商（OpenAI/Anthropic/Gemini/DeepSeek/OpenRouter/Ollama/自定义 OpenAI-compatible），确认数据政策，粘贴 Key，先测试连接，再保存。选择递归/合成模型。
+4. **学习**：保持默认“顾问 + 保守”，确认月度/单会话/单次预算与保留期限。正常使用 Agent。
+
+## 便携版使用
+
+- 必交付产物是免安装的 **`harness2-morphd-portable.exe`**（NSIS 安装版 `harness2-morphd-setup.exe` 为可选交付）。可放到任意目录（含 U 盘）直接双击运行；不写注册表、不写系统目录、不要求管理员权限。
+- 数据目录默认 `%USERPROFILE%\.morphd`；可用环境变量 `MORPHD_HOME` 或启动参数 `--data-dir <路径>` 指定。便携模式可加 `--portable` 把数据放在 exe 同目录的 `morphd-data`（真·随身）；CLI 启动器 `serve` 亦支持 `--home <目录>`。生效优先级：`--data-dir` > `--portable` > `MORPHD_HOME` > `%USERPROFILE%\.morphd`。
+- 便携版与 `npx` 路径共用同一引擎、配置格式、数据目录与 Web UI，功能一致，不按壳分叉。
+- 删除即卸载：删除 exe 与数据目录即完成卸载。**宿主适配注册**请先执行 `uninstall`（`npx @harness2-morphd/cli@latest uninstall` 或宿主页菜单），它会按安装清单逆序恢复包装器/hook 与备份，再删除文件即可零残留。
+
+## 离线安装 / 内网镜像
+
+所有 npm 包运行时都不下载任何内容，离线或内网环境可以：
+
+```powershell
+# 方式一：使用官方 tarball（平台包 tarball 与 CLI tarball 一同分发）
+npm install -g harness2-morphd-cli-<版本>.tgz
+npm install -g harness2-morphd-win32-x64-<版本>.tgz
+
+# 方式二：指向内网 registry 镜像
+npm install --registry=https://mirror.internal.example.com @harness2-morphd/cli
+```
+
+安装后 `setup`/`doctor` 不需要访问 npm registry；除你配置的模型服务商端点外没有任何外部请求。
+
+## 支持矩阵
+
+详见 [compatibility.md](compatibility.md)。摘要：
+
+- **平台**：仅 Windows 10 / 11 x64；不支持 Windows ARM64、Windows 7/8、macOS/Linux 或 WSL 内运行产品。
+- **Node**：NPM 安装器需 `>=20`；便携 exe 无需 Node；Python 3.12/3.13 仅源码开发/构建引擎时需要。
+- **宿主（固定基线，major.minor 兼容范围内接受）**：dsh `0.2.1-rc.2`（原生插件 beta，默认走包装器）、Claude Code `2.1.302`、Codex `0.144.6`；不在兼容矩阵内的版本只展示、零写入。
+- **上游 Harness²**：`1cfe254e8d25`（未修改 vendored 副本，仅严格引擎路径使用）。
 
 ## 日常
 

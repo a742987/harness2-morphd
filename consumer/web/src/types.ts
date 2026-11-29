@@ -22,6 +22,9 @@ export interface BudgetNumbers {
   blocked: boolean;
   reason: string;
   by_kind?: { kind: string; label: string; usd: number }[];
+  // Contract C.4.3: top-level monthly mirror on GET /api/budget.
+  spent?: number;
+  remaining?: number;
 }
 
 export interface Status {
@@ -53,20 +56,77 @@ export interface Status {
     focus: boolean;
     trust_level: string;
     change_appetite: string;
+    // Contract (wave 2): the EFFECTIVE auto-apply state, not the stored flag.
+    auto_apply?: boolean;
   };
   budget: BudgetNumbers;
   job: { running: string | null; queued: number };
   tray: { available: boolean; status: string };
   vault: { keychain: boolean; vault: boolean; vault_unlocked: boolean };
   feedback?: {
-    prompts: {
-      project_id: string;
-      downranked: boolean;
-      counts: Record<string, number>;
-      quiet_until?: string | null;
-    }[];
+    prompts: FeedbackPrompt[];
   };
   started_at: string;
+}
+
+export interface FeedbackPrompt {
+  project_id: string;
+  downranked: boolean;
+  counts: Record<string, number>;
+  quiet_until?: string | null;
+  // Contract (wave 2): which trigger fired so the prompt explains the real cause.
+  trigger?: "ignores" | "not_useful" | string | null;
+  // Contract (wave 2): kinds muted via "不再建议此类"; the UI filters these out of
+  // the primary inbox defensively even when the server already suppresses them.
+  suppressed_kinds?: string[];
+  // Contract (wave 2): indefinite project mute via reason "mute_project".
+  project_muted?: boolean;
+}
+
+// Wave-2 learning endpoints (pause/resume/vacation/pause-and-restore) return the
+// Settings object plus a `_runtime` sidecar instead of the old flat `{state}` blob.
+export interface LearningRuntime {
+  paused?: boolean;
+  paused_until?: string | null;
+  paused_forever?: boolean;
+  vacation?: boolean;
+  last_vacation_skipped?: number;
+  incognito_next?: boolean;
+  incognito_sessions?: string[];
+}
+
+export type SettingsResponse = Settings & { _runtime?: LearningRuntime };
+
+export interface IncognitoResponse {
+  active: boolean;
+  state?: {
+    next?: boolean;
+    sessions?: string[];
+    [key: string]: unknown;
+  };
+}
+
+export interface PrivacyPreviewResponse {
+  payload: Record<string, unknown>;
+  redactions: unknown[];
+}
+
+export interface PrivacyDeleteResponse {
+  ok: boolean;
+  removed?: Record<string, number>;
+}
+
+export interface PrivacyImportConflict {
+  path?: string;
+  current?: unknown;
+  incoming?: unknown;
+  [key: string]: unknown;
+}
+
+export interface PrivacyImportResponse {
+  ok: boolean;
+  conflicts?: PrivacyImportConflict[];
+  imported?: Record<string, unknown>;
 }
 
 export interface Settings {
@@ -161,6 +221,8 @@ export interface Provider {
   local?: boolean;
   has_key?: boolean;
   key_hint?: string;
+  // Contract (wave 2): provider records may carry the recursion probe result.
+  recursion_ok?: boolean;
   created_at?: string;
   updated_at?: string;
 }
@@ -180,6 +242,10 @@ export interface ProviderTestResult {
   estimated_cost_usd: number;
   tool_mode_possible: boolean | null;
   price_known: boolean;
+  // Contract (wave 2): richer capability probe results for the test call.
+  json_mode_possible?: boolean | null;
+  recursion_ok?: boolean | null;
+  budget_cap_usd?: number;
 }
 
 export interface ProvidersPayload {
@@ -342,24 +408,42 @@ export interface JobRecord {
   error: { error?: { code: string; message: string; action: string } } | null;
 }
 
+export interface ProjectBudget {
+  monthly_usd?: number;
+  per_session_usd?: number;
+  per_job_usd?: number;
+  [key: string]: number | undefined;
+}
+
+export interface ProjectCadence {
+  weekly_cap?: number;
+  quiet_hours?: [string, string] | null;
+  [key: string]: unknown;
+}
+
 export interface ProjectSettings {
   id: string;
   root: string;
   enabled: boolean;
+  // Contract (wave 2): absolute block — no automatic OR manual analysis.
+  never_learn?: boolean;
   sensitive: boolean;
   local_only: boolean;
   domain: string;
   excluded_globs: string[];
   retention_days: number;
-  budget: Record<string, number>;
-  cadence: Record<string, unknown>;
+  budget: ProjectBudget;
+  cadence: ProjectCadence;
   trust_level: string | null;
   change_appetite: string | null;
 }
 
 export interface Diagnostics {
   app_version: string;
-  home: string;
+  // Contract (wave 2): GET /api/diagnostics no longer returns the absolute home
+  // path; it gains a `versions` block (app/api/config/hosts).
+  home?: string;
+  versions?: { app?: string; api?: string; config?: string; hosts?: string };
   permissions_ok: boolean;
   disk: { bytes: number; files: number };
   hosts: { name: string; ok: boolean; detail: string }[];

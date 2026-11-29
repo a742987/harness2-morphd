@@ -906,7 +906,7 @@ def test_claude_harness_tree_never_includes_settings_or_hooks(tmp_path, monkeypa
         "wrapper": str(tmp_path / "claude.cmd"),
     }
     service.hosts._save_install(
-        {"version": 1, "app_version": "0.5.0", "platform": "win32-x64", "hosts": [record]}
+        {"version": 1, "app_version": "0.6.0", "platform": "win32-x64", "hosts": [record]}
     )
     tree = service.hosts.read_harness_tree("claude-code", project_root=str(project))
     assert "CLAUDE.md" in tree

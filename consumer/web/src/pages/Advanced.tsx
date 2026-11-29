@@ -177,7 +177,7 @@ export function Advanced() {
           </div>
           <div className="danger-action">
             <div>
-              <strong>{l("恢复原始 harness", "Restore original harness")}</strong>
+              <strong>{l("恢复最初的工作方式", "Restore the original agent files")}</strong>
               <p className="sub">
                 {l("使用最早的快照恢复文件，并检测手动修改；在宿主页执行。", "Restore the earliest snapshot and detect manual edits on Hosts.")}
               </p>
@@ -200,7 +200,7 @@ export function Advanced() {
 
       <Section title={l("版本与兼容", "Version and compatibility")} subtitle={l("宿主版本不在矩阵内时不会写入。", "Out-of-matrix host versions are never written to.")}>
         <div className="grid-3">
-          <div className="fact"><strong>harness2-morphd</strong>{app.status?.app_version || "0.5.0"}</div>
+          <div className="fact"><strong>harness2-morphd</strong>{app.status?.app_version || "0.6.0"}</div>
           <div className="fact"><strong>Harness²</strong>1cfe254e8d25</div>
           <div className="fact"><strong>dsh</strong>0.2.1-rc.2</div>
           <div className="fact"><strong>Codex</strong>0.144.6</div>

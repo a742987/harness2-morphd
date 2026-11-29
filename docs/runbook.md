@@ -8,8 +8,13 @@ Scheduler entry, daemon, cron, or cloud queue.
 
 ### Electron desktop (recommended for end users)
 
-- Install `harness2-morphd Setup <version>.exe` (per-user NSIS) or run the portable
-  `harness2-morphd <version>.exe`. No administrator rights are required.
+- Run the **required portable artifact** `harness2-morphd-portable.exe` (no install; runs from
+  any directory including removable disks) or install the **optional** per-user NSIS
+  `harness2-morphd-setup.exe`. Neither needs administrator rights, registry writes or
+  system-directory writes.
+- Data directory precedence: `--data-dir <path>` > `--portable` (data in `morphd-data` next to
+  the exe) > `MORPHD_HOME` > `%USERPROFILE%\.morphd`. Delete-to-uninstall = remove the exe and
+  the data directory, after running `uninstall` once to restore host registrations.
 - Installers and the engine are **unsigned unless the release was built with Authenticode
   certificate secrets**; unsigned builds may show a SmartScreen warning.
 - The desktop shell loads the local UI from the host server. The tray appears only while the
@@ -28,9 +33,14 @@ npx @harness2-morphd/cli@latest doctor
   `MORPHD_ENGINE_BIN`. Python source is development-only (`MORPHD_ALLOW_PYTHON_ENGINE=1`).
   Missing platform packages produce an actionable error and are never downloaded from an
   arbitrary URL.
-- `setup` adapts the host and opens the three-step guide. Finishing the guide closes the
+- `setup` asks for confirmation **before adapting a host** (interactive y/N; `--yes` for
+  non-interactive; without a TTY the guide UI opens for confirmation). It then opens the
+  three-step guide. Finishing the guide closes the
   temporary installer UI; it is not resident. If no host is found, the UI still opens so you
   can select a folder manually.
+- Offline / intranet mirror: the launcher performs no registry access at runtime — side-load
+  the CLI + `win32-x64` tarballs with `npm install -g <tgz>`, or install with
+  `--registry=<mirror>`. See `docs/help.md` and `packages/cli/README.md`.
 
 ### Source / development
 
@@ -47,12 +57,18 @@ morphd setup --host dsh --project C:\path\to\project
 
 ```powershell
 npm run release                 # verify + engine, npm tarballs, installers, SBOM, checksums
-npm run verify:release          # local unsigned build (signing status is explicit)
+npm run verify:release          # verify a local unsigned build (signing status is explicit)
 npm run verify:release:signed   # require Authenticode verification
 ```
 
 - The GitHub workflow only releases tags equal to `v<package.json version>` and checks every
-  package/Python version first.
+  version site first: all five package.json manifests, `pyproject.toml`, `APP_VERSION`,
+  `morphd/__init__.py` `__version__` and the CLI `VERSION` constant (mirrored by
+  `build_release.ps1`).
+- v0.6 artifact policy: `harness2-morphd-portable.exe` is **required**; NSIS
+  `harness2-morphd-setup.exe` is optional. `build_release.ps1 -PortableOnly` skips the NSIS
+  build, and `verify_release.ps1` fails when the portable artifact is missing from the release
+  directory.
 - Set `MORPHD_SIGN_CERT_BASE64` and `MORPHD_SIGN_PASSWORD` repository secrets to enable
   Authenticode signing. Without them the release is explicitly unsigned.
 - GitHub flattens release asset paths, so the published `SHA256SUMS-windows.txt` uses
@@ -134,7 +150,9 @@ explicit confirmation, a budget lock, auto-rollback, and a snapshot.
   keys or full sessions. Windows ACLs inherit from the user profile.
 - Send preview uses the same redaction/exclusion path as real requests. Criteria, credentials,
   private keys, `.env` files, and excluded globs never enter the payload.
-- Telemetry is off and not implemented; no device fingerprint or package list is uploaded.
+- Telemetry is off and not implemented; the settings toggle is a reserved no-op (ADR-0011) —
+  enabling it starts no pipeline and uploads nothing. No device fingerprint or package list is
+  uploaded.
 
 ## 9. Advanced engine operations (enterprise/strict)
 

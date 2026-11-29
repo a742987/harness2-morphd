@@ -13,15 +13,19 @@ from typing import Any
 
 from .. import sanitize
 from .. import store as engine_store
+from . import APP_VERSION
+from .budget import ConsumerBudget
 from .errors import ConsumerError
 from .keychain import KeyVault
-from .settings import parse_role
+from .settings import SettingsManager, parse_role
 from .store import ConsumerStore
 from .util import new_id
 
 ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_TIMEOUT = 60
 DEFAULT_MAX_OUTPUT = 4096
+# PRD §9 连接测试: a dedicated tiny cap so "Test" clicks cannot bypass the ledger.
+TEST_BUDGET_CAP_USD = 0.05
 
 
 @dataclass
@@ -79,6 +83,15 @@ def validate_provider(payload: dict, *, provider_id: str = "") -> dict:
         raise ConsumerError("INVALID_REQUEST", "Base URL 无效。", "填写完整的 http(s) 地址。")
     if parsed.username or parsed.password:
         raise ConsumerError("INVALID_REQUEST", "Base URL 不能包含凭据。", "把 Key 填到单独的字段。")
+    # C.3.9: provider clients talk directly to the user endpoint over HTTPS; only a
+    # loopback/LAN endpoint (e.g. Ollama) may stay on plain http.
+    local = _is_local_url(base_url) or bool(payload.get("local"))
+    if parsed.scheme == "http" and not local:
+        raise ConsumerError(
+            "INVALID_REQUEST",
+            "非本地服务商必须使用 HTTPS，Key 不能明文传输。",
+            "把 Base URL 改为 https:// 开头；只有本机/LAN 端点可以使用 http。",
+        )
     model = str(payload.get("model", "")).strip()
     if not model:
         raise ConsumerError("PROVIDER_MODEL_MISSING", "还没有填写模型 ID。", "填写服务商文档中的模型名。")
@@ -102,7 +115,6 @@ def validate_provider(payload: dict, *, provider_id: str = "") -> dict:
             raise ConsumerError("INVALID_REQUEST", "价格不能为负数。", "填写非负数字。")
         clean_price[key] = value
     clean_price["confirmed"] = bool(price.get("confirmed", False))
-    local = _is_local_url(base_url) or bool(payload.get("local"))
     if local and not clean_price.get("confirmed"):
         clean_price["confirmed"] = True
     context_window = payload.get("context_window", 128_000)
@@ -211,7 +223,7 @@ class ProviderClient:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "morphd/0.5",
+            "User-Agent": f"morphd/{APP_VERSION}",
         }
         if self.provider["protocol"] == "anthropic":
             if self.key:
@@ -617,14 +629,49 @@ class ProviderClient:
         return self._finish("".join(text_parts), calls, usage, latency, finish, started)
 
     # --- connection test ------------------------------------------------------
-    def test(self, *, temporary_key: str | None = None) -> dict:
-        key = temporary_key if temporary_key is not None else self.key
+    def test(
+        self,
+        *,
+        temporary_key: str | None = None,
+        budget: ConsumerBudget | None = None,
+        budget_cap_usd: float | None = None,
+    ) -> dict:
+        # PRD §9: a temporary key is in-memory only and must never overwrite the stored
+        # one -- keep the original separately and restore it in the finally block.
+        original_key = self.key
         if temporary_key is not None:
             self.key = temporary_key
         self.test_mode = True
+        cap = TEST_BUDGET_CAP_USD if budget_cap_usd is None else max(0.0, float(budget_cap_usd))
         steps: list[dict] = []
         started = time.monotonic()
         tokens_cost = 0.0
+        spent = 0.0
+
+        def budget_gate() -> None:
+            if spent >= cap:
+                raise ConsumerError(
+                    "BUDGET_EXCEEDED",
+                    f"连接测试的极小预算上限（{cap} USD）已用完，没有继续发起后续探测。",
+                    "确认并填写该模型的价格，或调高单次分析预算后重试。",
+                    details={"budget_cap_usd": cap, "spent_usd": round(spent, 8)},
+                )
+
+        def bill(completion: Completion) -> None:
+            nonlocal spent, tokens_cost
+            tokens_cost += completion.cost_usd or 0.0
+            if budget is not None:
+                # The same ledger records test spend; unknown price blocks (never $0).
+                spent += budget.charge(
+                    completion.cost_usd,
+                    kind="provider_test",
+                    label="provider_test",
+                    estimated=completion.cost_estimated or completion.cost_usd is None,
+                    usage=completion.usage,
+                )
+            else:
+                spent += completion.cost_usd or 0.0
+
         try:
             reachable = True
             models: list[str] = []
@@ -685,6 +732,7 @@ class ProviderClient:
                     f"服务商没有返回模型 {self.provider['model']}。",
                     "检查模型 ID，或直接保存后测试对话。",
                 )
+            budget_gate()
             completion = self.complete(
                 [
                     {"role": "system", "content": "You are a connectivity probe. Reply with OK."},
@@ -693,7 +741,7 @@ class ProviderClient:
                 max_tokens=16,
                 temperature=0.0,
             )
-            tokens_cost += completion.cost_usd or 0.0
+            bill(completion)
             steps.append(
                 {
                     "name": "chat",
@@ -704,6 +752,7 @@ class ProviderClient:
             tool_ok = None
             if self.provider.get("supports_tools"):
                 try:
+                    budget_gate()
                     probe_completion = self.complete(
                         [{"role": "user", "content": "Call the ping tool with value 1."}],
                         tools=[
@@ -719,7 +768,7 @@ class ProviderClient:
                         ],
                         max_tokens=64,
                     )
-                    tokens_cost += probe_completion.cost_usd or 0.0
+                    bill(probe_completion)
                     tool_ok = bool(probe_completion.tool_calls)
                     steps.append(
                         {
@@ -729,7 +778,43 @@ class ProviderClient:
                         }
                     )
                 except ConsumerError as exc:
+                    if exc.code in ("BUDGET_EXCEEDED", "BUDGET_UNKNOWN_PRICE"):
+                        raise
                     steps.append({"name": "tools", "ok": False, "detail": exc.message})
+            json_ok = False
+            try:
+                budget_gate()
+                json_probe = self.complete(
+                    [
+                        {
+                            "role": "user",
+                            "content": 'Reply with exactly this JSON object: {"ok": true}',
+                        }
+                    ],
+                    response_format="json",
+                    max_tokens=32,
+                    temperature=0.0,
+                )
+                bill(json_probe)
+                try:
+                    parsed_probe = json.loads((json_probe.text or "").strip())
+                    json_ok = isinstance(parsed_probe, dict)
+                except ValueError:
+                    json_ok = False
+                steps.append(
+                    {
+                        "name": "json",
+                        "ok": json_ok,
+                        "detail": "支持 JSON 输出" if json_ok else "未返回可解析的 JSON；补丁模式不可用",
+                    }
+                )
+            except ConsumerError as exc:
+                if exc.code in ("BUDGET_EXCEEDED", "BUDGET_UNKNOWN_PRICE"):
+                    raise
+                steps.append({"name": "json", "ok": False, "detail": exc.message})
+            # C.3.9 line 382: a model is recursion-capable when it passed the tool probe
+            # OR the JSON probe; anything else may only serve judge/display roles.
+            recursion_ok = bool(tool_ok) or json_ok
             estimated = compute_cost(
                 self.provider,
                 {
@@ -744,12 +829,15 @@ class ProviderClient:
                 "model": self.provider["model"],
                 "provider": self.provider.get("label", ""),
                 "estimated_cost_usd": round(tokens_cost, 8),
+                "budget_cap_usd": round(cap, 8),
                 "tool_mode_possible": tool_ok,
+                "json_mode_possible": json_ok,
+                "recursion_ok": recursion_ok,
                 "price_known": price_known(self.provider),
                 "price_estimate_note": estimated,
             }
         finally:
-            self.key = key
+            self.key = original_key
             self.test_mode = False
 
 
@@ -806,6 +894,7 @@ class ProvidersManager:
         "max_output",
         "supports_tools",
         "supports_json",
+        "recursion_ok",
         "price",
         "data_policy",
         "data_policy_ack",
@@ -862,6 +951,9 @@ class ProvidersManager:
         existing = self.get(provider_id)
         merged = {**existing, **payload, "id": provider_id}
         clean = validate_provider(merged, provider_id=provider_id)
+        # The recursion verdict is an engine-side test outcome, never user input.
+        if "recursion_ok" in existing:
+            clean["recursion_ok"] = existing["recursion_ok"]
         if api_key:
             ref, hint = self.keyvault.set(provider_id, api_key)
             clean["key_ref"] = ref
@@ -869,6 +961,13 @@ class ProvidersManager:
             old_ref = existing.get("key_ref")
             if old_ref and old_ref != ref:
                 self.keyvault.delete(old_ref)
+        elif bool(payload.get("clear_key")):
+            # PRD §9 key lifecycle: revoke/rotate a key while keeping the provider record.
+            if existing.get("key_ref"):
+                self.keyvault.delete(existing["key_ref"])
+            clean["key_ref"] = ""
+            clean["key_hint"] = ""
+            self.store.append_log("provider_key_cleared", provider_id=provider_id)
         else:
             clean["key_ref"] = existing.get("key_ref", "")
             clean["key_hint"] = existing.get("key_hint", "")
@@ -906,6 +1005,10 @@ class ProvidersManager:
         return {"ok": True, "deleted": len(removed), "ids": removed}
 
     def test(self, provider_id: str | None, payload: dict | None, temporary_key: str | None = None) -> dict:
+        # C.4.3 documents `{temporary_key?}` on the test endpoint while older clients send
+        # `api_key`; accept both spellings.
+        if temporary_key is None and isinstance(payload, dict):
+            temporary_key = payload.get("temporary_key")
         if provider_id:
             provider = self.get(provider_id)
             if temporary_key is not None:
@@ -926,11 +1029,39 @@ class ProvidersManager:
             key = temporary_key or str(payload.get("api_key") or "")
             if not spec.get("local") and not key:
                 raise ConsumerError("PROVIDER_AUTH_FAILED", "测试连接需要 Key。", "填写 Key 后重试。")
-        result = ProviderClient(spec, key).test(temporary_key=None)
+        # PRD §9: connection-test completions are real model calls, so they run against a
+        # dedicated tiny cap in the same ledger, disclosed up-front via `budget_cap_usd`.
+        budget = ConsumerBudget(self.store)
+        settings = SettingsManager(self.store).load()
+        per_job = float(settings.get("budget", {}).get("per_job_usd", TEST_BUDGET_CAP_USD) or 0.0)
+        cap = min(per_job, TEST_BUDGET_CAP_USD) if per_job > 0 else TEST_BUDGET_CAP_USD
+        result = ProviderClient(spec, key).test(
+            temporary_key=None, budget=budget, budget_cap_usd=cap
+        )
+        if provider_id:
+            self._persist_recursion_ok(provider_id, bool(result.get("recursion_ok")))
         self.store.append_log(
-            "provider_tested", provider_id=spec.get("id"), ok=result.get("ok"), temporary=bool(temporary_key)
+            "provider_tested",
+            provider_id=spec.get("id"),
+            ok=result.get("ok"),
+            temporary=bool(temporary_key),
+            recursion_ok=result.get("recursion_ok"),
         )
         return result
+
+    def _persist_recursion_ok(self, provider_id: str, recursion_ok: bool) -> None:
+        providers = self._load()
+        changed = False
+        for provider in providers.get("providers", []):
+            if provider.get("id") == provider_id:
+                provider["recursion_ok"] = bool(recursion_ok)
+                changed = True
+        if changed:
+            self._save(providers)
+
+    def budget_events(self) -> list[dict]:
+        """Expose the shared budget ledger so connection-test spend is auditable."""
+        return ConsumerBudget(self.store).events()
 
     # --- role resolution ------------------------------------------------------
     def _spec_for_ref(self, ref: str) -> tuple[dict, str]:
@@ -963,12 +1094,29 @@ class ProvidersManager:
         refs = [ref] + [item for item in models.get("fallbacks", []) if item and item != ref][:3]
         clients = []
         local_only = bool(settings.get("privacy", {}).get("local_only"))
+        egress_filtered = 0
         for item in refs:
             spec, key = self._spec_for_ref(item)
             if local_only and not spec.get("local"):
+                egress_filtered += 1
                 continue
+            if role in ("proposer", "composer") and spec.get("recursion_ok") is False:
+                # C.3.9 line 382: a model that failed the tool/JSON recursion probe may
+                # only serve judge/display roles; the engine (not the UI) refuses it here.
+                raise ConsumerError(
+                    "PROVIDER_NOT_RECURSIVE",
+                    f"模型 {spec.get('model')} 未通过工具/JSON 递归测试，不能用于提案或组合角色。",
+                    "在模型页重跑连接测试确认递归能力，或为递归角色选择支持工具或 JSON 补丁模式的模型。",
+                    status=422,
+                )
             clients.append(ProviderClient(spec, key))
         if not clients:
+            if egress_filtered:
+                raise ConsumerError(
+                    "EGRESS_BLOCKED",
+                    "仅本地模型模式下没有可用的本地模型，内容不会发往云端。",
+                    "接入 Ollama/LM Studio，或关闭“仅本地模型”。",
+                )
             raise ConsumerError(
                 "PROVIDER_NOT_CONFIGURED",
                 "仅本地模型模式下没有可用的本地模型。",

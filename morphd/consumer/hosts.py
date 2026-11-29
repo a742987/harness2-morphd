@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -67,6 +68,10 @@ _REGISTRY_APP_PATH_ROOTS = (
     ),
 )
 _EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat")
+# C.3.7 identity markers: dsh is only ever distributed as this npm package, so auto
+# discovery must verify the package name in addition to the version output and the
+# config structure. Claude Code/Codex markers per C.3.7 are version output + config.
+HOST_PACKAGES = {"dsh": "@deepseek-ai/dsh"}
 _REGISTRY_VALUE_NAMES = ("DisplayName", "DisplayVersion", "InstallLocation", "DisplayIcon")
 _REGISTRY_MAX_SUBKEYS = 10_000
 
@@ -521,7 +526,78 @@ def _config_state(kind: str, config_dir: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def inspect_executable(executable: Path, kind: str, *, config_dir: Path | None = None) -> dict:
+def looks_like_config(kind: str, path: Path) -> bool:
+    """Structural check that ``path`` is the host's config directory (never name alone)."""
+    if kind == "dsh":
+        return (
+            (path / "profiles").is_dir()
+            or (path / "sessions").is_dir()
+            or (path / "config.toml").is_file()
+        )
+    if kind == "claude-code":
+        return (
+            (path / "settings.json").is_file()
+            or (path / "settings.local.json").is_file()
+            or (path / "projects").is_dir()
+        )
+    return (path / "config.toml").is_file() or (path / "sessions").is_dir()
+
+
+def package_identity_ok(kind: str, executable: Path) -> bool:
+    """C.3.7 package-name marker for auto-discovered hosts.
+
+    Searches the executable's directory chain and the conventional npm layouts
+    (``node_modules/@scope/pkg/package.json`` next to a ``.bin`` shim) for a package
+    manifest whose ``name`` matches the expected package. A host that cannot present
+    this marker is identity-uncertain: discovery reports ``identity_unknown`` and the
+    user must pick the folder explicitly through the manual path instead.
+    """
+    expected = HOST_PACKAGES.get(kind)
+    if not expected:
+        return True
+    expected_key = expected.lower()
+    executable = Path(executable)
+    roots = [executable.parent, *list(executable.parents)[:6]]
+    for root in roots:
+        manifest = root / "package.json"
+        if manifest.is_file():
+            try:
+                payload = json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                payload = None
+            if isinstance(payload, dict) and str(payload.get("name") or "").lower() == expected_key:
+                return True
+        # npm bin shims live in <prefix>/node_modules/.bin; the package sits beside them.
+        for candidate in (
+            root / "node_modules" / expected,
+            root / expected,
+        ):
+            manifest = candidate / "package.json"
+            try:
+                if not manifest.is_file():
+                    continue
+                payload = json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict) and str(payload.get("name") or "").lower() == expected_key:
+                return True
+    return False
+
+
+def inspect_executable(
+    executable: Path,
+    kind: str,
+    *,
+    config_dir: Path | None = None,
+    verify_markers: bool = False,
+) -> dict:
+    """Probe one candidate executable.
+
+    ``verify_markers=True`` (the auto-discovery path per C.3.7/D1) additionally demands
+    the package-name and config-structure markers; a failure is reported as
+    ``identity_unknown`` so nothing is ever written for a name-impostor. The manual path
+    keeps its own explicit structure rejection inside ``validate_manual``.
+    """
     executable = Path(executable).expanduser()
     try:
         executable = executable.resolve()
@@ -536,11 +612,23 @@ def inspect_executable(executable: Path, kind: str, *, config_dir: Path | None =
     config_dirs = [config_dir] if config_dir else _default_config_dirs(kind)
     config = _config_dir([p for p in config_dirs if p])
     config_ok, config_reason = _config_state(kind, config)
+    markers_failed: list[str] = []
+    if verify_markers and identity_ok:
+        if not package_identity_ok(kind, executable):
+            markers_failed.append("package")
+        if config is not None and config.is_dir() and not looks_like_config(kind, config):
+            markers_failed.append("config_structure")
+        if markers_failed:
+            identity_ok = False
     compatible = False
     reason = ""
     vt = _version_tuple(version)
     if not identity_ok:
-        reason = "无法确认这是目标 Harness"
+        reason = (
+            f"身份标记校验失败（{', '.join(markers_failed)}）"
+            if markers_failed
+            else "无法确认这是目标 Harness"
+        )
     elif vt is None:
         reason = "无法读取版本"
     elif vt[:2] != COMPATIBLE_MINORS[kind]:
@@ -777,6 +865,28 @@ class HostManager:
             pass
 
     # --- install record -------------------------------------------------------
+    @staticmethod
+    def _detect_npm_package() -> str:
+        """C.4.2/C.4.5 ``npm_package``: how this engine was launched.
+
+        Detection order: explicit ``MORPHD_NPM_PACKAGE`` (set by the launcher or tests),
+        the npm-provided ``npm_package_name``/``npm_package_version`` pair, then the
+        product default for the npm/npx distribution channel. Packaged portable builds
+        carry no npm provenance and record an empty string.
+        """
+        explicit = str(os.environ.get("MORPHD_NPM_PACKAGE") or "").strip()
+        if explicit:
+            return explicit
+        if getattr(sys, "frozen", False) or Path(sys.executable).name.lower().startswith(
+            ("morphd-engine", "harness2-morphd")
+        ):
+            return ""
+        name = str(os.environ.get("npm_package_name") or "").strip()
+        version = str(os.environ.get("npm_package_version") or "").strip()
+        if name:
+            return f"{name}@{version}" if version else name
+        return f"@harness2-morphd/cli@{APP_VERSION}"
+
     def _load_install(self) -> dict:
         raw = self.store.read_json(self.store.install_path, default={})
         if not isinstance(raw, dict):
@@ -788,6 +898,11 @@ class HostManager:
         return raw
 
     def _save_install(self, payload: dict) -> None:
+        # C.4.2 schema completeness: top-level npm_package and a stable uninstall_token
+        # (generated once, then preserved on every re-adapt/uninstall-record edit).
+        payload.setdefault("npm_package", self._detect_npm_package())
+        if not str(payload.get("uninstall_token") or "").strip():
+            payload["uninstall_token"] = secrets.token_urlsafe(32)
         with self.store.lock("install"):
             self.store.write_json(self.store.install_path, payload)
 
@@ -869,7 +984,8 @@ class HostManager:
             ):
                 config_dir = Path(str(record["config_dir"])).expanduser()
             try:
-                candidate = inspect_executable(path, kind, config_dir=config_dir)
+                # D1/C.3.7: auto-discovery enforces all three identity markers.
+                candidate = inspect_executable(path, kind, config_dir=config_dir, verify_markers=True)
             except (ConsumerError, OSError):
                 continue
             candidate["sources"] = list(item["sources"])
@@ -971,19 +1087,7 @@ class HostManager:
 
     @staticmethod
     def _looks_like_config(kind: str, path: Path) -> bool:
-        if kind == "dsh":
-            return (
-                (path / "profiles").is_dir()
-                or (path / "sessions").is_dir()
-                or (path / "config.toml").is_file()
-            )
-        if kind == "claude-code":
-            return (
-                (path / "settings.json").is_file()
-                or (path / "settings.local.json").is_file()
-                or (path / "projects").is_dir()
-            )
-        return (path / "config.toml").is_file() or (path / "sessions").is_dir()
+        return looks_like_config(kind, path)
 
     # --- adaptation -----------------------------------------------------------
     @staticmethod
@@ -1017,15 +1121,38 @@ class HostManager:
         kind = str(candidate.get("kind") or "")
         if kind not in HOST_BINARIES:
             raise ConsumerError("HOST_UNSUPPORTED", "未知宿主。", "选择 dsh、Claude Code 或 Codex。")
-        if not candidate.get("compatible", False):
+        executable = Path(str(candidate.get("executable") or "")).resolve()
+        if not executable.is_file():
+            raise ConsumerError("HOST_NOT_FOUND", "Harness 可执行文件不存在。", "重新发现或手动指定。")
+        # D2/C.4.4: re-run the server-side identity probe at write time and derive
+        # compatible/version/identity from the FRESH result. Client-supplied flags are
+        # ignored so a tampered or stale discovery payload can never bypass the
+        # unsupported-version / unknown-identity zero-write guard (the 30s discovery
+        # cache and the discovery→adapt gap are both closed by this re-inspection).
+        manual_origin = bool(candidate.get("manual"))
+        raw_config = str(candidate.get("config_dir") or "").strip()
+        recheck = inspect_executable(
+            executable,
+            kind,
+            config_dir=Path(raw_config).expanduser() if raw_config else None,
+            verify_markers=not manual_origin,
+        )
+        candidate = {
+            **candidate,
+            "version": recheck.get("version", ""),
+            "identity": recheck.get("identity", "unknown"),
+            "compatible": bool(recheck.get("compatible")),
+            "config_dir": recheck.get("config_dir", ""),
+            "config_writable": bool(recheck.get("config_writable")),
+            "status": recheck.get("status"),
+            "reason": recheck.get("reason", ""),
+        }
+        if not candidate["compatible"]:
             raise ConsumerError(
                 "HOST_UNSUPPORTED",
                 candidate.get("reason") or "这个 Harness 版本不在支持范围内。",
                 "查看兼容矩阵，或升级宿主。",
             )
-        executable = Path(str(candidate.get("executable") or "")).resolve()
-        if not executable.is_file():
-            raise ConsumerError("HOST_NOT_FOUND", "Harness 可执行文件不存在。", "重新发现或手动指定。")
         if host_running(kind):
             raise ConsumerError(
                 "HOST_RUNNING",
@@ -1110,6 +1237,15 @@ class HostManager:
                     hook_path = str(hook_file)
                     integration = "hook"
             status = "adapted" if integration == "hook" else "beta"
+            notes = (
+                "通过 wrapper 启动宿主；原生 hook 不可用时自动分析会在下次启动续跑。"
+                if integration == "wrapper"
+                else "已安装 SessionEnd hook；请重启宿主生效。"
+            )
+            if register_plugin:
+                # C.4.1/§4.4 honesty: native dsh plugin insertion is not implemented
+                # (beta deviation). An explicit request must never silently no-op.
+                notes += " native plugin not yet supported; wrapper used（原生插件注册尚未支持，已使用 wrapper）。"
             record = {
                 "id": candidate.get("id") or _candidate_id(kind, str(executable), candidate.get("version", "")),
                 "host": kind,
@@ -1127,11 +1263,7 @@ class HostManager:
                 "created": created,
                 "status": status,
                 "installed_at": engine_store.utc_now(),
-                "notes": (
-                    "通过 wrapper 启动宿主；原生 hook 不可用时自动分析会在下次启动续跑。"
-                    if integration == "wrapper"
-                    else "已安装 SessionEnd hook；请重启宿主生效。"
-                ),
+                "notes": notes,
             }
             probe = self._probe(record)
             if not probe["ok"]:
@@ -1425,12 +1557,41 @@ class HostManager:
             raise ConsumerError("CANDIDATE_UNSAFE", f"{rel} 是符号链接/联接点或被其目录包含。", "移除符号链接或联接点后重试。")
         return target
 
-    def apply_tree(self, kind: str, tree: dict[str, str], *, project_root: str | None = None) -> list[str]:
+    def apply_tree(
+        self,
+        kind: str,
+        tree: dict[str, str],
+        *,
+        project_root: str | None = None,
+        expected_hashes: dict[str, str] | None = None,
+        lock_name: str = "harness-apply",
+    ) -> list[str]:
         """Write only the supplied files; callers pass the changed/added set, never a
-        snapshot of the whole harness (which could include settings or hooks)."""
-        written = []
-        for rel, text in tree.items():
-            target = self.target_for(kind, rel, project_root=project_root)
-            engine_store.atomic_write_text(target, text)
-            written.append(rel)
+        snapshot of the whole harness (which could include settings or hooks).
+
+        C.4.4: the whole critical section runs under the shared file lock and (when
+        ``expected_hashes`` are given) the pre-image of each target is re-verified
+        INSIDE the lock, closing the check-vs-write TOCTOU window that the caller-side
+        APPLY_CONFLICT comparison alone cannot close.
+        """
+        written: list[str] = []
+        with self.store.lock(lock_name):
+            for rel, text in tree.items():
+                target = self.target_for(kind, rel, project_root=project_root)
+                expected = str((expected_hashes or {}).get(rel) or "")
+                if expected:
+                    current = (
+                        engine_store.sha256_text(target.read_text(encoding="utf-8", errors="replace"))
+                        if target.is_file()
+                        else engine_store.sha256_text("")
+                    )
+                    if current != expected:
+                        raise ConsumerError(
+                            "APPLY_CONFLICT",
+                            f"{rel} 在检查后被再次修改，写入已中止。",
+                            "重新读取最新内容后再试；你的改动不会被覆盖。",
+                            details={"conflicts": [rel]},
+                        )
+                engine_store.atomic_write_text(target, text)
+                written.append(rel)
         return written

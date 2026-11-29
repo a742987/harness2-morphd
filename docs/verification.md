@@ -1,4 +1,25 @@
-# Verification record (2026-10-24, Windows 10/11 x64)
+# Verification record (2026-10-24, refreshed 2026-11-28, Windows 10/11 x64)
+
+> **v0.6 note (2026-11-18)**: the counts and artifact rows below were the last *executed*
+> evidence, captured at v0.5.0. The v0.6 conformance fixes (portable launch arguments, setup
+> confirmation, API response-shape alignment, leak-scan semantics, caps, etc.) were marked
+> "implemented, verification pending" until the integrator re-ran the suites.
+> **Refreshed 2026-11-28**: every automated suite below was re-executed on this workspace at
+> 0.6.0 sources (see the Automated results table); the pending *automated* items are now
+> verified. Items needing a real host, clean VM, GUI acceptance, code signing, or legal input
+> remain open in the n/a register below.
+> Per contract C.6/C.7 the n/a register below carries an owner column.
+
+> **2026-11-28 conformance fixes**: the Electron `pickFolder` bridge now resolves
+> `string | null` exactly as contract C.4.6 revision 2 specifies (main returns the path or
+> `null`; the web layer keeps the documented `{path}` envelope for the HTTP fallback);
+> the discovery tests no longer fall back to the real user home (`DEFAULT_CONFIG_DIR` is
+> isolated in `tests/test_prd06_hosts.py::_isolate`); the deferred auto-apply test seeds
+> `created_at` through the same frozen clock the sweep compares against; session/job/
+> candidate list endpoints are sorted deterministically (newest-first by timestamp + id)
+> instead of by file mtime; and the visual matrix gained a deterministic capture pipeline
+> (fixed run root, frozen seeding/browser clock, reduced motion, hidden scrollbars, stable
+> list order) with the screenshot-hash baseline reporting drift as advisory only.
 
 Environment: Windows 11 Pro x64 (10.0.26200), Windows Python 3.12.8, Node 24.12.0,
 Windows PowerShell 5.1, Microsoft Edge. The pinned Harness² `1cfe254e8d25` remains vendored
@@ -11,19 +32,19 @@ variables.
 
 | Suite | Command | Result |
 |---|---|---|
-| Engine + consumer | `.venv-win\Scripts\python.exe -X utf8 -m pytest -q` | **138 collected, all pass** |
-| Python lint | `.venv-win\Scripts\ruff.exe check morphd tests` | all checks pass |
-| Vendor integrity | `powershell scripts\verify_vendor.ps1` | all vendored files OK |
-| Web unit | `npm --prefix consumer/web test` | 13 Vitest tests pass |
+| Engine + consumer | `.venv-win\Scripts\python.exe -X utf8 -m pytest -q` | **335 collected, all pass (2026-11-28 rerun)** |
+| Python lint | `.venv-win\Scripts\ruff.exe check morphd tests` | all checks pass (2026-11-28 rerun) |
+| Vendor integrity | `powershell scripts\verify_vendor.ps1` | all vendored files OK (2026-11-28 rerun) |
+| Web unit | `npm --prefix consumer/web test` | 30 Vitest tests pass (2026-11-28 rerun) |
 | Web design lint | `npm --prefix consumer/web run lint` | three-color/radius/lint + tsc pass |
 | Web build | `npm --prefix consumer/web run build` | Vite build pass; UI assets emitted |
-| Visual/a11y matrix | `npm --prefix consumer/web run test:visual:matrix` | **35 axe scans, 38 screenshots, 13/13 keyboard checks; 0 serious/critical/moderate/minor** |
-| NPM CLI | `npm --prefix packages/cli test` | 5/5 pass (fake engine, `.cmd` launcher path) |
+| Visual/a11y matrix | `npm --prefix consumer/web run test:visual:matrix` | **PASS (2026-11-28): 47 axe scans, 50 screenshots, 13/13 keyboard checks; 0 serious/critical/moderate/minor; 0 horizontal overflow. Runs with a deterministic capture pipeline; the screenshot-hash baseline reports drift as advisory (fractional-DPI rasterization noise) — pixel baseline-diff remains an n/a register item.** |
+| NPM CLI | `npm --prefix packages/cli test` | 7/7 pass (fake engine, `.cmd` launcher path; 2026-11-28 rerun) |
 | Tray helper | `npm --prefix packages/tray test` | 2/2 pass (attach-only, no host spawn) |
-| Electron security | `npm --prefix consumer/electron test` | 5/5 pass (sandbox/CSP/IPC/preload/folder picker/checksum) |
+| Electron security | `npm --prefix consumer/electron test` | 20/20 pass (sandbox/CSP/IPC/preload/folder picker/checksum/data-dir precedence; 2026-11-28 rerun) |
 | Electron typecheck/build | `npm --prefix consumer/electron run build` | tsc pass |
-| Full workspace test | `npm test` | ruff + 138 pytest + web + CLI + tray + Electron pass |
-| Release verification | `powershell scripts\verify_release.ps1 -ReleaseDir release -AllowUnsigned` | **release verification: OK** |
+| Full workspace test | `npm test` | ruff + 335 pytest + web + CLI + tray + Electron pass (2026-11-28) |
+| Release verification | `powershell scripts\verify_release.ps1 -ReleaseDir release -AllowUnsigned` | **release verification: OK (2026-11-28 rerun)** |
 
 The new regression groups cover:
 
@@ -45,8 +66,14 @@ The new regression groups cover:
 - failed rollouts report `delivered` and `correction_messages` as `null` rather than fabricated
   `false`/`0`;
 - the BYOK proposer bridge returns the upstream `Reply` shape and charges the engine budget guard;
-- provider connection tests do not retry, and content-policy refusals are not bypassed by a
-  fallback model;
+- provider add/test/delete-all runs against the OpenAI-compatible fake endpoint (connection
+  test with tool-mode + JSON probes, usage/cost mapping, tiny test-budget cap ledgered through
+  `ConsumerBudget`, no plaintext in payload or export); as of the 2026-11-18 v0.6 conformance
+  pass, `tests/test_prd06_byok.py` additionally exercises the Anthropic/Gemini wire shapes,
+  JSON patch-mode writer + whole-batch reject, fallback ordering (`fallback_used` on
+  auth/429/unavailable, never on a content-policy refusal), `max_attempts` retry charging,
+  WorkspaceGuard path rejection, and round-journal resume without re-billing (fresh full
+  suite green: 191 pytest; the suite grew to 335 collected by the 2026-11-28 rerun);
 - tab/radio widgets are arrow-key operable; the visual matrix drives the History tabs and the
   full apply/revert flow with the keyboard;
 - a `null` (unknown) completion signal is triaged as a signal and analyzed, not treated as a
@@ -60,30 +87,42 @@ The new regression groups cover:
 - an unmapped end reason mapped to bucket `other` records an explicit metric `warning`, and
   `turns_available` marks a runtime that reported no turn count;
 - unrecognized dsh session events are recorded and degraded rather than silently dropped;
-- the BYOK proposer honors `max_attempts` (retries reserve and charge budget per real call);
+- `max_attempts` retry charging is implemented (each retry reserves/charges the budget per
+  real call) but the bridge test stubs the inner proposer, so the retry path itself is not
+  exercised by the automated suite (see n/a register);
 - the Python scanner rejects a module-scope file write even when it is the value of an assignment
   (`p = Path("f").write_text(...)`) while leaving the same write inside a function allowed;
 - stricter settings/project validation rejects non-boolean cadence flags, model refs that are not
   `provider/model`, and project budgets/cadence out of range.
 
-## Windows packaging results (rebuilt 2026-10-24)
+## Windows packaging results (rebuilt 2026-11-28, v0.6.0)
+
+> Executed 0.6.0 rebuild via `npm run release -- -SkipTests -ElectronMirror … -BuilderMirror …`
+> (npmmirror used because github.com release downloads time out from this network; the mirror
+> only affects build-time binary downloads, not the shipped artifacts). The suite was green
+> before the build (335 pytest / 30 web / 7 CLI / 2 tray / 20 Electron; visual matrix PASS);
+> `-SkipTests` only skipped the in-build repeat. `verify_release.ps1
+> -AllowUnsigned` → **release verification: OK** (checksums complete, SBOM CycloneDX 1.5 with
+> 5 hashed release artifacts, explicit unsigned status, required portable artifact present).
+> Artifacts embed the 2026-11-28 sources (pickFolder bridge shape, home sr-only table fix,
+> deterministic list ordering).
 
 | Artifact | Result |
 |---|---|
-| Engine | PyInstaller `--onefile` → `dist\morphd-engine.exe` (26.6 MB) |
-| Engine smoke | `version` prints 0.5.0 and pinned runtime versions from an unpacked executable |
-| Packaged local API/UI | `serve --config-only` wrote a loopback `server.json`; Windows `Invoke-WebRequest` returned UI **200** with CSP, `/api/status` **401** without auth, and the process exited on the stop marker |
-| Platform package | `harness2-morphd-win32-x64-0.5.0.tgz` (27.6 MB, engine + `SHA256SUMS`) |
-| Platform checksum | `sha256sum -c SHA256SUMS` → `bin/morphd-engine.exe: OK` |
-| CLI package | `harness2-morphd-cli-0.5.0.tgz` (5 files, verified engine required in production) |
-| Tray package | `harness2-morphd-tray-0.5.0.tgz` (5 files) |
-| Electron NSIS | `harness2-morphd Setup 0.5.0.exe` (104.2 MB) |
-| Electron portable | `harness2-morphd 0.5.0.exe` (104 MB) |
+| Engine | PyInstaller `--onefile` → `dist\morphd-engine.exe` (27.9 MB) |
+| Engine smoke | `version` prints 0.6.0 and pinned runtime versions from the packaged executable (see below) |
+| Packaged local API/UI | `serve --config-only` wrote a loopback `server.json`; UI **200** with CSP, `/api/status` **401** without auth; process exited on the stop marker (re-executed against the 2026-11-28 build: same results, no residue in `tasklist`) |
+| Platform package | `harness2-morphd-win32-x64-0.6.0.tgz` (27.6 MB, engine + `SHA256SUMS`) |
+| Platform checksum | `SHA256SUMS` inside the tarball covers `bin/morphd-engine.exe`; release-wide `SHA256SUMS-windows.txt` verified by `verify_release.ps1` |
+| CLI package | `harness2-morphd-cli-0.6.0.tgz` (verified engine required in production) |
+| Tray package | `harness2-morphd-tray-0.6.0.tgz` |
+| Electron NSIS (optional artifact in v0.6) | `harness2-morphd-setup.exe` (109.3 MB), sha256 `dbc34d48…1f7701`; skippable via `-PortableOnly` |
+| Electron portable (required artifact) | `harness2-morphd-portable.exe` (109.1 MB), sha256 `cdb690cf…436e41`; `verify_release.ps1` fails when this artifact is missing (regression-tested) |
 | NSIS uninstall hook | `build/installer.nsh` configures `customUnInstall` to remove host wrappers/hooks through the bundled engine and ask whether to delete local data/keys. **Not executed in this environment.** |
 | Signing | **Skipped** — no Authenticode certificate; artifacts are unsigned |
 | Checksums | `release\SHA256SUMS-windows.txt`; `verify_release.ps1` checks every published file |
 | GitHub Release checksums | Assets are flattened by GitHub; the workflow publishes a regenerated checksum file with basenames |
-| SBOM | `release\sbom.cdx.json` (CycloneDX 1.5, 54 components, 5 release artifacts) |
+| SBOM | `release\sbom.cdx.json` (CycloneDX 1.5, 56 components, 5 release artifacts) |
 
 The Electron shell verifies the bundled engine's SHA-256 before launch; the CLI and tray helper
 verify the platform package's `SHA256SUMS`. Production engine resolution no longer falls back to
@@ -96,8 +135,10 @@ verify the platform package's `SHA256SUMS`. Production engine resolution no long
   custom auto-apply window, pause-recording modes and snapshot retention.
 - Credential Manager fallback encrypted vault round-trip; no plaintext key in the vault file;
   legacy plaintext provider fields are migrated/removed.
-- BYOK OpenAI-compatible completion/test; tool-mode connection probe; cost/usage; fallback
-  recording; content-policy refusal is not retried or silently switched.
+- BYOK OpenAI-compatible completion/test with the fake provider; tool-mode + JSON connection
+  probes; cost/usage mapping; settings validation of fallback role references. Anthropic/Gemini
+  wire formats, fallback degradation ordering, refusal non-bypass, patch mode, `max_attempts`
+  and round-journal resume are covered by `tests/test_prd06_byok.py` (2026-11-18 pass).
 - Three-tier budget reservations/charges/hard stops/unknown price; project budgets cannot raise
   the global cap; a pre-call guard stops before the next model call.
 - Quiet hours, weekly cap, down-ranking, pause/resume, vacation skip summary, incognito
@@ -114,7 +155,10 @@ verify the platform package's `SHA256SUMS`. Production engine resolution no long
   files the candidate touched.
 - 100 unique sessions enqueue with no duplicates; duplicate session/end is idempotent; trial
   observations ignore duplicate/blocked sessions; a single elected worker processes the shared
-  queue across multiple host processes.
+  queue across multiple host processes (`tests/test_prd06_lifecycle.py::test_primary_worker_picks_up_jobs_enqueued_by_non_primary_process`);
+  Claude hook install/rollback + SessionEnd dedupe (`tests/test_prd06_hosts.py::test_claude_adapt_installs_hook_and_session_end_pipeline_dedupes`);
+  checkpoint recovery releases reservations and re-queues without re-billing
+  (`tests/test_prd06_lifecycle.py::test_recover_releases_reservation_and_requeues_without_rebilling`).
 - Manual analysis preview includes a cost estimate; sensitive-project analysis requires manual
   action; reset learning keeps sessions/snapshots/keys.
 - Local API auth exchange, CSRF rejection, Host-header rejection, CSP, static UI, 401 without
@@ -142,21 +186,29 @@ Screenshots in [`docs/evidence/ui/`](evidence/ui/) were regenerated by the matri
 
 ## Not verified (explicit n/a / beta)
 
-| Item | Why | Follow-up |
-|---|---|---|
-| Real dsh/Claude/Codex lifecycle and session-end APIs | Hosts are not installed/authenticated in this environment. The dsh idle watcher, Claude hook and Codex wrapper have fake-CLI coverage only. | Run the compatibility matrix on pinned hosts; record raw events. |
-| Native dsh Cordis plugin | Session-close API not evidenced; wrapper is used instead. | Validate plugin API on dsh 0.2.1-rc.2; otherwise keep beta. |
-| Real model calls through BYOK | No user keys/credentials available; fake provider only. | Test each protocol against official endpoints, capture usage/errors. |
-| Authenticode, SmartScreen, clean-machine install/uninstall | No code-signing certificate or clean Windows VM. | Sign in release CI; run install/uninstall/SmartScreen matrix. |
-| npm provenance/2FA | Local automation token used; not a CI OIDC provenance run. | Publish from GitHub Actions with provenance/trusted publishing. |
-| Tray GUI, high DPI/dark mode, multi-host aggregation | No GUI automation for the Windows notification area in this environment. The singleton/pid/heartbeat logic is unit-level only. | Run the tray checklist; verify no orphan tray after crash, one tray for two hosts. |
-| Container/egress enforcement | Depends on an external container/firewall. | Validate with an external container runtime and a network deny test. |
-| Real 100-session host run | Fake sessions only. | Run the 100-session acceptance on a real host and keep logs. |
-| Enterprise P2/P3 gate on real tasks | No real task library/team. | Build a task set and run M1/M2 gates. |
-| Electron GUI E2E (native picker, close-to-tray, NSIS uninstall hook) | Launching windowed GUI automation is out of scope for this agent session. The security unit test asserts the picker/IPC/preload contract; the NSIS hook is built but not executed. | Run Playwright-Electron + a clean VM uninstall test. |
-| “Apply to all projects” scope | Not implemented; applying is fixed to the candidate's current project so a change cannot silently spread across projects. | Add a reviewed multi-project apply/revert design before enabling it. |
-| Windows Credential Manager on a real user profile | Tests force the encrypted-vault fallback. | Run a manual key save/read/delete test on a clean Windows profile. |
-| Real native folder picker via the browser path | Headless/WSL cannot render the OS dialog. Electron path is contract-tested. | Manual click-through on Windows desktop. |
+Per contract C.6/C.7 every unverified item records reason, **owner** and follow-up plan.
+
+| Item | Why | Owner | Follow-up |
+|---|---|---|---|
+| Real dsh/Claude/Codex lifecycle and session-end APIs | Hosts are not installed/authenticated in this environment. The dsh idle watcher, Claude hook and Codex wrapper have fake-CLI coverage only. | Host-integration owner | Run the compatibility matrix on pinned hosts; record raw events. |
+| Native dsh Cordis plugin | Session-close API not evidenced; wrapper is used instead. | Host-integration owner | Validate plugin API on dsh 0.2.1-rc.2; otherwise keep beta. |
+| Real model calls through BYOK | No user keys/credentials available; fake provider only. | Host-integration owner | Test each protocol against official endpoints, capture usage/errors. |
+| ~~Anthropic/Gemini wire formats, JSON patch mode, fallback ordering, refusal non-bypass, `max_attempts` retry charging~~ | RETIRED 2026-11-18: `tests/test_prd06_byok.py` (27 tests) now exercises all of these against a local threaded HTTP fake provider; fresh full suite green (191 pytest at the time; 335 collected on the 2026-11-28 rerun). C5/C.3.9 restored to `done`. | — | — |
+| Authenticode, SmartScreen, clean-machine install/uninstall | No code-signing certificate or clean Windows VM. | Release owner | Sign in release CI; run install/uninstall/SmartScreen matrix. |
+| npm provenance/2FA | Local automation token used; not a CI OIDC provenance run. | Release owner | Publish from GitHub Actions with provenance/trusted publishing. |
+| Portable exe run from an arbitrary directory / removable disk (FR-C15, R6) | Implemented (NSIS optional, portable required, `harness2-morphd-portable.exe`); no clean VM or GUI automation available in this environment, so the acceptance run is pending. | Release owner | After the 0.6.0 release build, run the portable exe from a non-system directory and a USB disk on a clean Windows 10/11 x64 VM; keep logs/screenshots. |
+| Portable data directory next to the exe (`--data-dir` / `--portable` → `morphd-data`; `MORPHD_HOME`; CLI `serve --home`) | Launch arguments are implemented and unit-adjacent code paths exist, but real-machine behaviour (per-exe data isolation, drive-letter moves) is not verified here. | Release owner | Include in the same clean-VM/USB matrix: start portable from a moved directory, confirm data follows the chosen directory and precedence order. |
+| Delete-to-uninstall zero residue | No clean VM to snapshot before/after; wrapper restoration itself is covered by fake-host tests only. | Release owner | Clean-VM check: run portable, adapt a fake host, delete exe + data dir, then verify no process/port/registry/scheduled-task/startup residue and `uninstall` restores the host. |
+| Tray GUI, high DPI/dark mode, multi-host aggregation | No GUI automation for the Windows notification area in this environment. The singleton/pid/heartbeat logic is unit-level only. | Release owner | Run the tray checklist; verify no orphan tray after crash, one tray for two hosts. |
+| Container/egress enforcement | Depends on an external container/firewall; no consumer-path raiser exists — `EGRESS_BLOCKED` stays reserved for the enterprise container path. | Release owner | Validate with an external container runtime and a network deny test. |
+| Real 100-session host run | Fake sessions only. | Host-integration owner | Run the 100-session acceptance on a real host and keep logs. |
+| Enterprise P2/P3 gate on real tasks | No real task library/team. | Host-integration owner | Build a task set and run M1/M2 gates. |
+| Electron GUI E2E (native picker, close-to-tray, NSIS uninstall hook) | Launching windowed GUI automation is out of scope for this agent session. The security unit test asserts the picker/IPC/preload contract; the NSIS hook is built but not executed. | Release owner | Run Playwright-Electron + a clean VM uninstall test. |
+| “Apply to all projects” scope | Not implemented; applying is fixed to the candidate's current project so a change cannot silently spread across projects (ADR-0004). | Design | Add a reviewed multi-project apply/revert design before enabling it. |
+| Windows Credential Manager on a real user profile | Tests force the encrypted-vault fallback. | Release owner | Run a manual key save/read/delete test on a clean Windows profile. |
+| Real native folder picker via the browser path | Headless/WSL cannot render the OS dialog. Electron path is contract-tested. | Design | Manual click-through on Windows desktop. |
+| Pixel baseline-diff screenshot regression (contract C.5 视觉 row "截图回归") | The matrix now captures deterministically (fixed run root, frozen seeding/browser clock, reduced motion, hidden scrollbars, stable list order) and maintains a committed `visual-baseline.json` of per-screenshot sha256 hashes, but Edge's fractional-DPI rasterization is not pixel-stable run to run, so drift is reported as an advisory signal rather than a pass/fail gate. Claiming diff-regression passes would be overstated. | Design | Implement tolerant stored-baseline comparison (perceptual diff with thresholds) in `visual-check.mjs` across 100%/125%/150% DPI and light/dark, then upgrade this row to verified. |
+| Privacy contact / data-controller / regulatory complaint channel (C.8) | Pre-GA disclosure: `docs/privacy.md` intentionally carries a publisher-provided placeholder; real identity/legal review has not happened. | Legal | Publisher provides contact and controller details before formal distribution; legal review of privacy/terms brand copy (PRD §12 remaining work). |
 
 `n/a` items are product/release blockers for claiming C.6 Definition of Done; they are not
 silently treated as passing. See [`prd-mapping.md`](prd-mapping.md).

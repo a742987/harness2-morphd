@@ -29,6 +29,9 @@ import {
 import { TrayController } from "./tray.js";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
+// homeDir() reads process.argv, so the `--data-dir <path>` / `--portable` launch
+// arguments (PRD §4.3 / FR-C15, precedence over MORPHD_HOME) are picked up here and
+// threaded to every consumer below (engine spawn, host wrapper, server/runtime reads).
 const home = homeDir();
 const configOnly = process.argv.includes("--config-only");
 const launchHost = process.argv.includes("--launch-host");
@@ -382,8 +385,8 @@ function wireIpc(): void {
       title: PICK_FOLDER_TITLES[kind],
       properties: ["openDirectory"],
     });
-    if (result.canceled || result.filePaths.length === 0) return { path: "" };
-    return { path: result.filePaths[0] };
+    if (result.canceled || result.filePaths.length === 0) return null;
+    return result.filePaths[0];
   });
   ipcMain.handle("morphd:pause", async (event, until: unknown) => {
     if (!validSender(event) || !server || typeof until !== "string") throw new Error("forbidden");
@@ -497,6 +500,14 @@ async function boot(): Promise<void> {
     );
     tray.setBadgeEnabled(badgeEnabled);
     if (!tray.start()) {
+      // Genuine tray unavailability (the OS refused to create the icon) — the only path
+      // that sets the flag. A user choice is never a degradation: with
+      // settings.cadence.tray_enabled === false we never reach this block (no
+      // TrayController is constructed), and config-only mode has no tray by design.
+      // Contract with the Web UI: `document.documentElement.dataset.noTray === '1'`
+      // means the renderer must show the explicit "tray unavailable — degraded to
+      // window/browser UI only" banner (PRD §4.5 / FR-C17, no fake tray). The banner
+      // itself is owned by consumer/web; the shell only sets this flag.
       tray = null;
       if (mainWindow) {
         mainWindow.webContents.once("did-finish-load", () => {

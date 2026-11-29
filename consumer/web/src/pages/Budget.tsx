@@ -55,10 +55,12 @@ export function Budget() {
             <strong>{l("本月已花（估算）", "Spent this month (estimate)")}</strong>
             <Badge variant="inverse">{l("以账单为准", "Bill is authoritative")}</Badge>
           </div>
-          <div className="stat-value">{formatMoney(budget?.monthly.spent || 0, lang)}</div>
-          <Progress value={budget?.monthly.spent || 0} max={budget?.monthly.limit || 1} label={l("月度预算已用", "Monthly budget used")} />
+          {/* Wave-2 /api/budget mirrors the monthly tier at top level; prefer it with a
+              fallback to the unchanged tier objects. */}
+          <div className="stat-value">{formatMoney(budget?.spent ?? budget?.monthly.spent ?? 0, lang)}</div>
+          <Progress value={budget?.spent ?? budget?.monthly.spent ?? 0} max={budget?.monthly.limit || 1} label={l("月度预算已用", "Monthly budget used")} />
           <div className="spread mt-8">
-            <span className="small">{l("剩余", "Remaining")} {formatMoney(budget?.monthly.remaining || 0, lang)}</span>
+            <span className="small">{l("剩余", "Remaining")} {formatMoney(budget?.remaining ?? budget?.monthly.remaining ?? 0, lang)}</span>
             <span className="small">{l("上限", "Limit")} {formatMoney(budget?.monthly.limit || 0, lang)}</span>
           </div>
         </div>
@@ -98,39 +100,60 @@ export function Budget() {
         subtitle={l("修改会立即生效；进行中的调用不会被追扣，但下一次调用前会检查。", "Changes apply immediately; in-flight calls are not re-priced, but the next call is checked.")}
       >
         <div className="grid-3">
-          <Field label={l("月度上限（美元）", "Monthly limit (USD)")} hint={l("硬上限；达到即停止自动分析。", "Hard limit; automatic analysis stops when reached.")} htmlFor="budget-monthly">
-            <Input
-              id="budget-monthly"
-              type="number"
-              min={0}
-              step="0.5"
-              value={settings.budget.monthly_usd}
-              onChange={(event) => void save({ monthly_usd: Math.max(0, Number(event.target.value) || 0) })}
-              disabled={busy}
-            />
-          </Field>
-          <Field label={l("单会话上限（美元）", "Per-session limit (USD)")} hint={l("超过则不分析该会话。", "An over-budget session is not analyzed.")} htmlFor="budget-session">
-            <Input
-              id="budget-session"
-              type="number"
-              min={0}
-              step="0.1"
-              value={settings.budget.per_session_usd}
-              onChange={(event) => void save({ per_session_usd: Math.max(0, Number(event.target.value) || 0) })}
-              disabled={busy}
-            />
-          </Field>
-          <Field label={l("单次分析上限（美元）", "Per-analysis limit (USD)")} hint={l("超过则不启动模型调用。", "No model call starts when over budget.")} htmlFor="budget-job">
-            <Input
-              id="budget-job"
-              type="number"
-              min={0}
-              step="0.1"
-              value={settings.budget.per_job_usd}
-              onChange={(event) => void save({ per_job_usd: Math.max(0, Number(event.target.value) || 0) })}
-              disabled={busy}
-            />
-          </Field>
+          <div className="stack-sm">
+            <Field label={l("月度上限（美元）", "Monthly limit (USD)")} hint={l("硬上限；达到即停止自动分析。", "Hard limit; automatic analysis stops when reached.")} htmlFor="budget-monthly">
+              <Input
+                id="budget-monthly"
+                type="number"
+                min={0}
+                step="0.5"
+                value={settings.budget.monthly_usd}
+                onChange={(event) => void save({ monthly_usd: Math.max(0, Number(event.target.value) || 0) })}
+                disabled={busy}
+              />
+            </Field>
+            <p className="sub">
+              {l("已花", "Spent")} {formatMoney(budget?.monthly.spent || 0, lang)} · {l("剩余", "remaining")}{" "}
+              {formatMoney(budget?.monthly.remaining || 0, lang)}
+            </p>
+          </div>
+          <div className="stack-sm">
+            <Field label={l("单会话上限（美元）", "Per-session limit (USD)")} hint={l("超过则不分析该会话。", "An over-budget session is not analyzed.")} htmlFor="budget-session">
+              <Input
+                id="budget-session"
+                type="number"
+                min={0}
+                step="0.1"
+                value={settings.budget.per_session_usd}
+                onChange={(event) => void save({ per_session_usd: Math.max(0, Number(event.target.value) || 0) })}
+                disabled={busy}
+              />
+            </Field>
+            {/* FR-C8: every tier shows its own spent/remaining, not only the monthly one. */}
+            <p className="sub">
+              {l("当前会话已花", "Current session spent")}{" "}
+              {formatMoney(budget?.session.spent || 0, lang)} · {l("剩余", "remaining")}{" "}
+              {formatMoney(budget?.session.remaining || 0, lang)}
+            </p>
+          </div>
+          <div className="stack-sm">
+            <Field label={l("单次分析上限（美元）", "Per-analysis limit (USD)")} hint={l("超过则不启动模型调用。", "No model call starts when over budget.")} htmlFor="budget-job">
+              <Input
+                id="budget-job"
+                type="number"
+                min={0}
+                step="0.1"
+                value={settings.budget.per_job_usd}
+                onChange={(event) => void save({ per_job_usd: Math.max(0, Number(event.target.value) || 0) })}
+                disabled={busy}
+              />
+            </Field>
+            <p className="sub">
+              {l("最近一次分析已花", "Latest analysis spent")}{" "}
+              {formatMoney(budget?.job.spent || 0, lang)} · {l("剩余", "remaining")}{" "}
+              {formatMoney(budget?.job.remaining || 0, lang)}
+            </p>
+          </div>
         </div>
         <div className="grid-2 mt-16">
           <Field label={l("预算提醒（0–100%）", "Budget alert (0–100%)")} hint={l("达到比例时在应用内提醒一次；不会发送系统通知。", "One in-app alert at this ratio; no system notification.")} htmlFor="budget-alert">

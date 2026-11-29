@@ -15,6 +15,28 @@ import { Models } from "./pages/Models";
 import { Onboarding } from "./pages/Onboarding";
 import { Privacy } from "./pages/Privacy";
 import { useApp } from "./state";
+import type { Page } from "./types";
+
+const PAGE_TITLES: Record<Page, { zh: string; en: string }> = {
+  home: { zh: "首页", en: "Home" },
+  hosts: { zh: "宿主", en: "Hosts" },
+  models: { zh: "模型", en: "Models" },
+  learning: { zh: "学习", en: "Learning" },
+  budget: { zh: "预算", en: "Budget" },
+  history: { zh: "历史", en: "History" },
+  privacy: { zh: "隐私", en: "Privacy" },
+  diagnostics: { zh: "诊断", en: "Diagnostics" },
+  help: { zh: "帮助", en: "Help" },
+  advanced: { zh: "高级", en: "Advanced" },
+};
+
+export function pageDocumentTitle(page: Page, lang: "zh" | "en"): string {
+  // PRD §7.1/§4.2: localized page names with the harness2-morphd brand; the old
+  // "hosts · morphd" codename title is retired.
+  if (page === "home") return "harness2-morphd";
+  const names = PAGE_TITLES[page] || PAGE_TITLES.home;
+  return lang === "zh" ? `${names.zh} · harness2-morphd` : `${names.en} · harness2-morphd`;
+}
 
 function BootScreen() {
   const app = useApp();
@@ -125,7 +147,7 @@ function Shell() {
     root.dataset.motion = motion;
     root.dataset.sr = app.settings?.ui.screen_reader_optimized === false ? "off" : "on";
     root.lang = lang === "zh" ? "zh-CN" : "en";
-    document.title = app.page === "home" ? "morphd" : `${app.page} · morphd`;
+    document.title = pageDocumentTitle(app.page, lang);
   }, [theme, font, contrast, motion, lang, app.page, app.settings?.ui.screen_reader_optimized]);
 
   if (app.booting) {

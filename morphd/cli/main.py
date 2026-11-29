@@ -643,6 +643,31 @@ def cmd_serve(args) -> int:
     )
 
 
+def _setup_plan(candidate: dict, project: str, service) -> list[str]:
+    """PRD §5.1 step 1-2: what will be backed up / modified, and how to undo."""
+    kind = str(candidate.get("kind") or "")
+    home = Path(service.store.home)
+    binary = {"dsh": "dsh", "claude-code": "claude", "codex": "codex"}.get(kind, kind)
+    lines = [
+        f"发现宿主：{kind} {candidate.get('version')}（{candidate.get('executable')}）",
+        f"项目文件夹：{project}",
+        f"将新建：wrapper {home / 'hosts' / kind / 'bin' / (binary + '.cmd')}（仅本工具目录，不动宿主安装文件）",
+    ]
+    if kind == "claude-code":
+        config_dir = str(candidate.get("config_dir") or "").strip()
+        hook_dir = Path(project) / ".claude" if project else Path(config_dir or ".")
+        hook_file = hook_dir / "settings.local.json"
+        if hook_file.is_file():
+            lines.append(f"将备份并修改：{hook_file}（旧内容先备份到 {home / 'hosts'} 下，可完整还原）")
+        else:
+            lines.append(f"将新建：{hook_file}（SessionStart/SessionEnd hook）")
+    lines.append(
+        "不会读取或上传会话内容以外的数据；不请求管理员权限；不安装/升级宿主。"
+    )
+    lines.append(f"如何撤销：morphd uninstall --host {kind}（按清单逆序恢复备份并删除写入的文件）。")
+    return lines
+
+
 def cmd_setup(args) -> int:
     from ..consumer.errors import ConsumerError
     from ..consumer.settings import ProjectManager
@@ -705,18 +730,61 @@ def cmd_setup(args) -> int:
         else:
             candidate = compatible[0]
     project = args.project or os.getcwd()
+    summary = _setup_plan(candidate, project, service)
     print(
         f"morphd: adapting {candidate.get('kind')} {candidate.get('version')} "
         f"at {candidate.get('executable')} (project {project})",
         file=sys.stderr,
     )
+    for line in summary:
+        print(f"morphd: {line}", file=sys.stderr)
     if args.dry_run:
         _print_json({"dry_run": True, "candidate": candidate, "project_root": project})
         return 0
-    record = service.hosts_adapt(
-        {"candidate": candidate, "project_root": project, "manual": bool(args.install_path)},
-        confirm=True,
-    )
+    # PRD §4.4/§5.1: 用户确认才适配 — the npx/CLI one-command path must confirm before
+    # anything is backed up or written, exactly like the Web UI. --yes is the explicit
+    # non-interactive acknowledgement; a non-TTY run without --yes performs ZERO
+    # adaptation and defers confirmation to the (temporarily opened) UI.
+    if not getattr(args, "yes", False):
+        interactive = False
+        try:
+            interactive = bool(sys.stdin and sys.stdin.isatty())
+        except (ValueError, OSError):
+            interactive = False
+        if not interactive:
+            _print_json(
+                {
+                    "ok": True,
+                    "adapted": False,
+                    "requires_confirmation": True,
+                    "candidate": candidate,
+                    "project_root": project,
+                    "plan": summary,
+                    "next": [
+                        "重新在终端运行并回答 y/N，或加 --yes 明确确认。",
+                        "或在打开的 Web UI 的引导页确认适配（不会写入任何未确认的改动）。",
+                    ],
+                }
+            )
+            return 0
+        try:
+            answer = input(f"morphd: 确认适配 {candidate.get('kind')}？将备份并修改上述文件 [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = "n"
+        if answer not in ("y", "yes"):
+            _print_json(
+                {
+                    "ok": True,
+                    "adapted": False,
+                    "confirmed": False,
+                    "candidate": candidate,
+                    "project_root": project,
+                    "plan": summary,
+                    "next": ["未做任何修改。需要时重新运行 morphd setup。"],
+                }
+            )
+            return 0
+    record = service.hosts_adapt({"candidate": candidate, "project_root": project}, confirm=True)
     project_record = ProjectManager(service.store).for_root(Path(project))
     _print_json(
         {
@@ -1035,10 +1103,22 @@ def build_parser() -> argparse.ArgumentParser:
     _common_paths(stats)
     stats.set_defaults(func=cmd_library)
 
-    serve_p = sub.add_parser("serve", help="run the local Web UI (advanced/diagnostic)")
+    serve_p = sub.add_parser(
+        "serve",
+        help=(
+            "advanced foreground entry for the local Web UI; not the product path — "
+            "learning normally runs inside the host (morphd host run). Without "
+            "--config-only this foreground process also runs the analysis worker "
+            "(spooled session-ends are ingested here); prefer --config-only for setup"
+        ),
+    )
     serve_p.add_argument("--open", action="store_true", help="open the UI in the default browser")
     serve_p.add_argument("--quiet", action="store_true")
-    serve_p.add_argument("--config-only", action="store_true", help="no worker, no automatic learning")
+    serve_p.add_argument(
+        "--config-only",
+        action="store_true",
+        help="configuration UI only: no worker, no automatic learning (installer/guide default)",
+    )
     serve_p.add_argument(
         "--exit-on-setup",
         action="store_true",
@@ -1047,11 +1127,19 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p.add_argument("--home", default=None)
     serve_p.set_defaults(func=cmd_serve)
 
-    setup_p = sub.add_parser("setup", help="discover and adapt a local Harness")
+    setup_p = sub.add_parser(
+        "setup",
+        help="discover and adapt a local Harness (shows the plan, then asks y/N; --yes to skip)",
+    )
     setup_p.add_argument("--host", choices=HOST_KINDS, default="")
     setup_p.add_argument("--project", default=None)
     setup_p.add_argument("--install-path", default=None)
     setup_p.add_argument("--config-path", default=None)
+    setup_p.add_argument(
+        "--yes",
+        action="store_true",
+        help="explicitly confirm adaptation without the interactive prompt (required for non-TTY runs)",
+    )
     setup_p.add_argument("--dry-run", action="store_true")
     setup_p.add_argument(
         "--allow-no-host",

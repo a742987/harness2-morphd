@@ -26,7 +26,7 @@ function run(args, engine, extraEnv = {}) {
 test("version and help do not need an engine", () => {
   const version = spawnSync(process.execPath, [cli, "--version"], { encoding: "utf8" });
   assert.equal(version.status, 0);
-  assert.match(version.stdout, /^0\.5\.0/);
+  assert.match(version.stdout, /^0\.6\.0/);
   const help = spawnSync(process.execPath, [cli, "help"], { encoding: "utf8" });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /setup/);
@@ -66,6 +66,34 @@ test("uninstall reads the install manifest and removes each host", () => {
   const calls = readFileSync(log, "utf8");
   assert.match(calls, /uninstall --host dsh/);
   assert.match(calls, /uninstall --host claude-code/);
+});
+
+test("offline smoke: doctor and setup run against the local engine fixture with no registry access", () => {
+  // Proves the documented offline procedure: with MORPHD_ENGINE_BIN pointing at the
+  // local fixture, setup/doctor never need the npm registry or any network. PATH is
+  // reduced to the temp dir so a hidden `npm` shell-out would not resolve, and the
+  // registry env var points at an unroutable port.
+  const dir = mkdtempSync(join(tmpdir(), "morphd-cli-offline-"));
+  const { script, log } = fakeEngine(dir);
+  const offlineEnv = {
+    PATH: dir,
+    npm_config_registry: "http://127.0.0.1:9/",
+    npm_config_offline: "true",
+  };
+  const doctor = run(["doctor"], script, offlineEnv);
+  assert.equal(doctor.status, 0, `doctor must work offline: ${doctor.stderr}`);
+  assert.match(doctor.stdout, /doctor: checks complete/);
+  const setup = run(["setup", "--yes", "--no-ui"], script, offlineEnv);
+  assert.equal(setup.status, 0, `setup must work offline: ${setup.stderr}`);
+  assert.match(readFileSync(log, "utf8"), /setup --yes/);
+  assert.match(setup.stdout, /setup complete/);
+});
+
+test("help documents the setup confirmation and --yes", () => {
+  const help = spawnSync(process.execPath, [cli, "help"], { encoding: "utf8" });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /setup \[--host [^\]]*\] \[--project DIR\] \[--yes\]/);
+  assert.match(help.stdout, /asks \[y\/N\] before adapting/);
 });
 
 test("missing platform package is actionable", () => {

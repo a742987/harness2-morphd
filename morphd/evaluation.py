@@ -166,10 +166,8 @@ def run_evaluation(
                 row["turns"] = None
                 row["correction_messages"] = None
             else:
-                if row.get("convergence_turns") is not None:
-                    row["convergence_cost"] = int(row["convergence_turns"])
-                else:
-                    row["convergence_cost"] = task.max_turns() + 1
+                # C.3.3: not-converged runs are charged the m+1 worst case via _turn_cost.
+                row["convergence_cost"] = _turn_cost(row, task)
                 row["tool_error_loop_int"] = 1 if row.get("tool_error_loop") else 0
         rows.append(
             {

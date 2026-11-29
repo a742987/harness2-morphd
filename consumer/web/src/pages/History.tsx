@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { api } from "../api";
 import { CandidateCard, CandidateDetailModal } from "../components/Candidate";
+import { isSuppressedFromInbox } from "../inbox";
 import {
   Badge,
   Button,
@@ -12,25 +13,14 @@ import {
   StatusMark,
   Tabs,
 } from "../components/UI";
-import { formatMoney, formatDate, timeAgo, useL, useLang } from "../i18n";
+import { END_REASON_LABELS, JOB_STATE_LABELS, labelFor } from "../labels";
+import { formatMoney, formatDate, humanError, timeAgo, useL, useLang } from "../i18n";
 import { useApp } from "../state";
-import type { Candidate, SessionRecord } from "../types";
+import type { Candidate, Lang, SessionRecord } from "../types";
 
-const STATUS_COPY: Record<string, { zh: string; en: string }> = {
-  recorded: { zh: "已记录", en: "Recorded" },
-  queued: { zh: "已入队", en: "Queued" },
-  analyzing: { zh: "分析中", en: "Analyzing" },
-  analyzed: { zh: "已分析", en: "Analyzed" },
-  applied: { zh: "已应用", en: "Applied" },
-  noop: { zh: "无需调整", en: "No change" },
-  paused: { zh: "已暂停", en: "Paused" },
-  disabled: { zh: "学习已关", en: "Learning off" },
-  project_disabled: { zh: "项目已禁用", en: "Project disabled" },
-  sensitive_project: { zh: "敏感项目", en: "Sensitive" },
-  needs_confirm: { zh: "等待确认", en: "Needs confirm" },
-  failed: { zh: "失败", en: "Failed" },
-  canceled: { zh: "已取消", en: "Canceled" },
-};
+const stateLabel = (state: string, lang: Lang): string => labelFor(JOB_STATE_LABELS, state, lang);
+const endReasonLabel = (reason: string, lang: Lang): string =>
+  labelFor(END_REASON_LABELS, reason, lang);
 
 type Tab = "inbox" | "candidates" | "sessions" | "jobs";
 
@@ -57,11 +47,14 @@ export function History() {
     estimated?: number;
   } | null>(null);
 
+  // FR-C13: muted kinds/projects never appear in the primary inbox (server suppresses;
+  // the UI filters defensively too).
   const inbox = app.candidates.filter(
     (candidate) =>
       candidate.state === "needs_apply" &&
       !candidate.feedback?.some((item) => item.reason === "ignore") &&
-      (!candidate.present_after || new Date(candidate.present_after).getTime() <= Date.now()),
+      (!candidate.present_after || new Date(candidate.present_after).getTime() <= Date.now()) &&
+      !isSuppressedFromInbox(candidate, app.status?.feedback),
   );
   const candidates = useMemo(
     () => (project ? app.candidates.filter((candidate) => candidate.project_id === project) : app.candidates),
@@ -257,7 +250,7 @@ export function History() {
                       </td>
                       <td>
                         <StatusMark tone={sessionTone(session.status)}>
-                          {STATUS_COPY[session.status]?.[lang] || session.status}
+                          {stateLabel(session.status, lang)}
                         </StatusMark>
                       </td>
                       <td className="actions">
@@ -314,16 +307,24 @@ export function History() {
                       </td>
                       <td>
                         <Badge variant={job.state === "failed" ? "dashed" : job.state === "applied" ? "accent" : "outline"}>
-                          {job.state}
+                          {stateLabel(job.state, lang)}
                         </Badge>
                       </td>
                       <td>{formatMoney(job.cost_usd || 0, lang)}</td>
                       <td className="small wrap-anywhere">
                         {job.reason || "—"}
                         {job.error?.error ? (
-                          <div>
-                            {job.error.error.code}: {job.error.error.message}
-                          </div>
+                          (() => {
+                            const human = humanError(job.error.error.code, job.error.error.message, job.error.error.action || "", lang);
+                            return (
+                              <div className="stack-sm mt-8">
+                                <strong>{human.what}</strong>
+                                <span>{human.why}</span>
+                                <span>{human.action}</span>
+                                <span className="sub">{human.money}</span>
+                              </div>
+                            );
+                          })()
                         ) : null}
                       </td>
                       <td className="actions">
@@ -421,11 +422,11 @@ function SessionDetails({ session, onClose }: { session: SessionRecord; onClose:
           <div className="grid-2">
             <div className="fact">
               <strong>{l("状态", "Status")}</strong>
-              {STATUS_COPY[session.status]?.[lang] || session.status}
+              {stateLabel(session.status, lang)}
             </div>
             <div className="fact">
               <strong>{l("结束原因", "End reason")}</strong>
-              {session.end_reason}
+              {endReasonLabel(session.end_reason, lang)}
             </div>
             <div className="fact">
               <strong>{l("达成", "Achieved")}</strong>

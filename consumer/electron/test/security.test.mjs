@@ -94,6 +94,6 @@ test("folder picker validates kind and uses the native directory dialog", () => 
     main,
     /dialog\.showOpenDialog\(\s*mainWindow\s*,\s*\{[\s\S]*?title:\s*PICK_FOLDER_TITLES\[kind\][\s\S]*?properties:\s*\[\s*"openDirectory"\s*\]/,
   );
-  assert.match(main, /result\.canceled[\s\S]*?path:\s*""/);
-  assert.match(main, /\{\s*path:\s*result\.filePaths\[0\]\s*\}/);
+  assert.match(main, /result\.canceled[\s\S]*?return null/);
+  assert.match(main, /return result\.filePaths\[0\];/);
 });

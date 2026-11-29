@@ -109,8 +109,13 @@ img { max-width: 100%; }
   margin: -1px;
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
+  /* display:table ignores width:1px (intrinsic min-content sizing) and would widen
+     document.scrollWidth; fixed layout honours the 1px box while keeping table semantics
+     for screen readers. */
+  table-layout: fixed;
 }
 
 .skip-link {
@@ -195,7 +200,9 @@ img { max-width: 100%; }
   gap: 10px;
   width: 100%;
   padding: 9px 10px;
-  border: var(--bw) solid transparent;
+  /* Layout-stable hidden edge: solid same-background color (PRD §7.4 forbids alpha-0
+     keyword colors). Hover/active swap the color to the line token. */
+  border: var(--bw) solid var(--panel);
   border-radius: var(--radius-8);
   background: var(--panel);
   color: var(--ink);
@@ -476,8 +483,10 @@ img { max-width: 100%; }
 .spinner {
   width: 15px;
   height: 15px;
+  /* Pure currentColor open ring: rotation is readable from the gap alone, so no green
+     stroke ever lands on white (PRD §7.4 contrast rule; finding: no alpha/named colors). */
   border: 2px solid currentColor;
-  border-right-color: var(--accent);
+  border-left-style: none;
   border-radius: 10px;
   animation: spin 0.9s linear infinite;
 }
@@ -555,10 +564,17 @@ img { max-width: 100%; }
   font-weight: 700;
 }
 .field-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   font-size: 0.8rem;
   font-weight: 700;
   border-left: 2px solid var(--ink);
   padding-left: 8px;
+}
+.field-error svg {
+  flex: none;
+  margin-top: 1px;
 }
 .input {
   width: 100%;
@@ -685,6 +701,34 @@ img { max-width: 100%; }
 .radio-card:hover { background: var(--accent); color: var(--accent-ink); }
 .radio-card.is-active { background: var(--accent); color: var(--accent-ink); }
 .radio-card.is-active .sub { color: var(--accent-ink); }
+/* PRD §7.4: disabled = dashed border + visible "Unavailable" text, never grey-out only. */
+.radio-card[disabled],
+.option[disabled] {
+  border-style: dashed;
+  cursor: not-allowed;
+}
+.radio-card[disabled]:hover,
+.option[disabled]:hover {
+  background: var(--canvas);
+  color: var(--ink);
+}
+.radio-card[disabled][data-disabled-label],
+.option[disabled][data-disabled-label] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.radio-card[disabled][data-disabled-label]::after,
+.option[disabled][data-disabled-label]::after {
+  content: attr(data-disabled-label);
+  align-self: flex-start;
+  margin-top: 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
 .radio-dot {
   flex: none;
   width: 16px;
@@ -738,7 +782,8 @@ img { max-width: 100%; }
   background: var(--canvas);
 }
 .tab {
-  border: var(--bw) solid transparent;
+  /* Solid same-background placeholder border; never the alpha-0 `transparent` keyword. */
+  border: var(--bw) solid var(--canvas);
   border-radius: var(--radius-6);
   background: var(--canvas);
   color: var(--ink);
@@ -1318,10 +1363,13 @@ td.actions { white-space: nowrap; }
 }
 
 @media (max-width: 900px) {
-  .app-shell { grid-template-columns: 1fr; }
+  /* minmax(0,1fr) + min-width:0 — grid/flex items default to min-width:auto, which lets
+     the nowrap nav row widen the whole page past the viewport (FR-C4 375px core flows). */
+  .app-shell { grid-template-columns: minmax(0, 1fr); }
   .sidebar {
     position: static;
     height: auto;
+    min-width: 0;
     border-right: none;
     border-bottom: var(--bw) solid var(--line);
     padding: 10px 12px;
@@ -1331,12 +1379,13 @@ td.actions { white-space: nowrap; }
   .nav {
     flex-direction: row;
     overflow-x: auto;
+    min-width: 0;
     padding-bottom: 2px;
   }
   .nav-item { width: auto; white-space: nowrap; padding: 7px 9px; }
   .sidebar-foot { display: none; }
   .topbar { display: flex; }
-  .content { padding-top: 22px; }
+  .content { padding-top: 22px; min-width: 0; }
 }
 
 @media (max-width: 680px) {

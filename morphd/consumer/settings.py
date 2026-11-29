@@ -105,6 +105,8 @@ DEFAULT_PROJECT: dict[str, Any] = {
     "enabled": True,
     "sensitive": False,
     "local_only": False,
+    # C.4.4: per-project opt-out from all learning (enforced in triage and the job queue).
+    "never_learn": False,
     "domain": "general",
     "excluded_globs": [],
     "retention_days": 30,
@@ -148,6 +150,12 @@ def validate_settings(payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise SettingsError("设置必须是 JSON 对象")
     merged = deep_merge(DEFAULT_SETTINGS, payload)
+    # C.4.3 (400 vs 500): a non-dict section value (e.g. {"cadence": null}) replaces the
+    # default through deep_merge; reject it here with SettingsError before any subscript
+    # below would raise TypeError and surface as HTTP 500.
+    for section in ("budget", "cadence", "privacy", "ui", "models", "analysis", "enterprise"):
+        if not isinstance(merged.get(section), dict):
+            raise SettingsError(f"{section} 必须是 JSON 对象")
     if merged["trust_level"] not in TRUST_LEVELS:
         raise SettingsError("未知的信任等级")
     if merged["change_appetite"] not in CHANGE_APPETITES:
@@ -308,7 +316,7 @@ def validate_project(payload: dict, *, root: Path | None = None) -> dict:
         merged["root"] = str(Path(root).resolve())
     if not merged["root"]:
         raise SettingsError("项目必须包含 root")
-    for key in ("enabled", "sensitive", "local_only"):
+    for key in ("enabled", "sensitive", "local_only", "never_learn"):
         if not isinstance(merged[key], bool):
             raise SettingsError(f"project.{key} 必须是布尔值")
     if merged["trust_level"] not in (None, *TRUST_LEVELS):
@@ -455,7 +463,11 @@ def effective_settings(settings: dict, project: dict | None) -> dict:
     merged["trust_level"] = project.get("trust_level") or settings["trust_level"]
     merged["change_appetite"] = project.get("change_appetite") or settings["change_appetite"]
     if project.get("sensitive"):
-        merged["privacy"]["local_only"] = bool(project.get("local_only"))
+        # FR-C9 / PRD §7.2: a sensitive project may escalate local_only, but a project that
+        # does not set it must never relax a globally enabled "only local models" boundary.
+        merged["privacy"]["local_only"] = bool(merged["privacy"].get("local_only")) or bool(
+            project.get("local_only")
+        )
         merged["auto_apply"] = False
     # Project overrides must never grant more automatic power than the global setting.
     if merged.get("trust_level") == "autopilot":

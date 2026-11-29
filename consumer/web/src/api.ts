@@ -4,15 +4,20 @@ import type {
   Candidate,
   Diagnostics,
   HostCandidate,
+  IncognitoResponse,
   InstallRecord,
   JobRecord,
   ManualProject,
+  PrivacyDeleteResponse,
+  PrivacyImportResponse,
+  PrivacyPreviewResponse,
   ProjectSettings,
   Provider,
   ProviderTestResult,
   ProvidersPayload,
   SessionRecord,
   Settings,
+  SettingsResponse,
   Status,
 } from "./types";
 
@@ -38,7 +43,7 @@ let connected = false;
 declare global {
   interface Window {
     morphd?: {
-      pickFolder?: (kind: string) => Promise<{ path?: string } | null>;
+      pickFolder?: (kind: string) => Promise<string | null>;
     };
   }
 }
@@ -46,15 +51,30 @@ declare global {
 const TOKEN_KEY = "morphd.bootstrap";
 const CSRF_KEY = "morphd.csrf";
 
+function readStoredToken(): string {
+  try {
+    return window.sessionStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function clearStoredToken(): void {
+  try {
+    window.sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* storage can be unavailable in hardened browsers */
+  }
+}
+
 function bootstrapToken(): string {
   const hash = window.location.hash.replace(/^#/, "");
   const fromHash = new URLSearchParams(hash).get("bootstrap") || "";
   if (fromHash) {
-    try {
-      window.sessionStorage.setItem(TOKEN_KEY, fromHash);
-    } catch {
-      /* storage can be unavailable in hardened browsers */
-    }
+    // The bootstrap token is one-time: it is exchanged for the HttpOnly cookie and
+    // never persisted for the tab's lifetime (PRD §8.6 / contract C.4.3). Drop any
+    // legacy copy left behind by older builds.
+    clearStoredToken();
     // Remove the token from the visible address while preserving the page route.
     const rest = hash
       .split("&")
@@ -68,11 +88,8 @@ function bootstrapToken(): string {
     window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${page}`);
     return fromHash;
   }
-  try {
-    return window.sessionStorage.getItem(TOKEN_KEY) || "";
-  } catch {
-    return "";
-  }
+  // Legacy fallback only: a token saved by an older build before a crash/reload.
+  return readStoredToken();
 }
 
 export async function exchange(): Promise<boolean> {
@@ -88,6 +105,9 @@ export async function exchange(): Promise<boolean> {
     if (!response.ok) return false;
     const payload = (await response.json()) as { csrf_token?: string };
     csrfToken = payload.csrf_token || "";
+    // Once the session cookie is minted, the one-time credential must not stay in
+    // page-readable storage for the rest of the tab's lifetime.
+    clearStoredToken();
     try {
       window.sessionStorage.setItem(CSRF_KEY, csrfToken);
     } catch {
@@ -157,6 +177,10 @@ export const api = {
   settings: () => request<Settings>("GET", "/api/settings"),
   saveSettings: (settings: Partial<Settings>) => request<Settings>("PUT", "/api/settings", settings),
   resetSettings: () => request<Settings>("POST", "/api/settings/reset", { confirm: true }),
+  // Contract (wave 2): PUT /api/providers/{id} with clear_key revokes the key but
+  // keeps the provider record.
+  revokeProviderKey: (id: string) =>
+    request<Provider>("PUT", `/api/providers/${encodeURIComponent(id)}`, { clear_key: true }),
   providers: async (): Promise<ProvidersPayload> => {
     const [providers, catalog] = await Promise.all([
       request<Provider[]>("GET", "/api/providers"),
@@ -190,8 +214,8 @@ export const api = {
   pickFolder: async (kind: string) => {
     const bridge = typeof window !== "undefined" ? window.morphd?.pickFolder : undefined;
     if (bridge) {
-      const result = await bridge(kind);
-      return { path: String(result?.path || "") };
+      const picked = await bridge(kind);
+      return { path: typeof picked === "string" ? picked : "" };
     }
     return request<{ path: string }>("POST", "/api/hosts/pick-folder", { kind });
   },
@@ -225,8 +249,9 @@ export const api = {
       job_id?: string;
       ok?: boolean;
     }>("POST", `/api/sessions/${encodeURIComponent(id)}/analyze`, { confirm }),
+  // Contract (wave 2): returns {"active": bool, "state": {...}}.
   incognito: (active: boolean, sessionId?: string) =>
-    request<Record<string, unknown>>("POST", "/api/sessions/incognito", {
+    request<IncognitoResponse>("POST", "/api/sessions/incognito", {
       active,
       session_id: sessionId,
     }),
@@ -250,10 +275,11 @@ export const api = {
     request<Candidate>("POST", `/api/candidates/${encodeURIComponent(id)}/apply`, { confirm: true }),
   revertCandidate: (id: string) =>
     request<Candidate>("POST", `/api/candidates/${encodeURIComponent(id)}/revert`, { confirm: true }),
-  feedback: (id: string, reason: string, note = "") =>
+  feedback: (id: string, reason: string, note = "", extra: Record<string, unknown> = {}) =>
     request<{ ok: boolean }>("POST", `/api/candidates/${encodeURIComponent(id)}/feedback`, {
       reason,
       note,
+      ...extra,
     }),
   respondFeedback: (projectId: string, reason: string) =>
     request<{ ok: boolean }>("POST", "/api/feedback/respond", {
@@ -265,19 +291,34 @@ export const api = {
       "GET",
       `/api/budget${project ? `?project=${encodeURIComponent(project)}` : ""}`,
     ),
-  pause: (until: string | null) =>
-    request<Record<string, unknown>>("POST", "/api/learning/pause", { until }),
-  resume: () => request<Record<string, unknown>>("POST", "/api/learning/resume", {}),
-  vacation: (active: boolean) =>
-    request<Record<string, unknown>>("POST", "/api/learning/vacation", { active }),
+  // Contract (wave 2): pause/resume/vacation return the Settings object (with a
+  // `_runtime` sidecar) instead of the old flat `{state}` payload.
+  pause: (until: string | null) => request<SettingsResponse>("POST", "/api/learning/pause", { until }),
+  resume: () => request<SettingsResponse>("POST", "/api/learning/resume", {}),
+  // Wave-2 learning endpoints return Settings + `_runtime`; older builds returned
+  // a flat `{state}` blob. Both spellings are accepted so the UI never blanks out.
+  vacationSkipped: (result: unknown) => {
+    const record = (result || {}) as {
+      _runtime?: { last_vacation_skipped?: number };
+      state?: { last_vacation_skipped?: number };
+    };
+    return Number(record._runtime?.last_vacation_skipped ?? record.state?.last_vacation_skipped ?? 0);
+  },
+  vacation: (active: boolean) => request<SettingsResponse>("POST", "/api/learning/vacation", { active }),
+  // Contract (wave 2): FR-C9 one-click pause + restore-original.
+  pauseAndRestore: (payload: Record<string, unknown> = {}) =>
+    request<SettingsResponse>("POST", "/api/learning/pause-and-restore", { confirm: true, ...payload }),
+  // Contract (wave 2): POST /api/privacy/preview -> {payload, redactions}.
   preview: (sessionId: string) =>
-    request<Record<string, unknown>>(
-      "GET",
-      `/api/privacy/preview?session_id=${encodeURIComponent(sessionId)}`,
-    ),
+    request<PrivacyPreviewResponse>("POST", "/api/privacy/preview", { session_id: sessionId }),
+  // Contract (wave 2): POST /api/privacy/delete -> {ok, removed}.
   deleteData: (payload: Record<string, unknown>) =>
-    request<Record<string, unknown>>("POST", "/api/privacy/delete", { ...payload, confirm: true }),
-  exportData: () => request<{ path: string; bundle: Record<string, unknown> }>("GET", "/api/privacy/export"),
+    request<PrivacyDeleteResponse>("POST", "/api/privacy/delete", { ...payload, confirm: true }),
+  // Contract (wave 2): POST /api/privacy/import -> validate/migrate/conflict summary.
+  importBundle: (bundle: Record<string, unknown>, confirm = false) =>
+    request<PrivacyImportResponse>("POST", "/api/privacy/import", { bundle, confirm }),
+  exportData: () =>
+    request<{ path: string; bundle: Record<string, unknown> }>("GET", "/api/privacy/export"),
   retention: () => request<Record<string, number>>("POST", "/api/privacy/retention", {}),
   diagnostics: () => request<Diagnostics>("GET", "/api/diagnostics"),
   projects: () => request<ProjectSettings[]>("GET", "/api/projects"),

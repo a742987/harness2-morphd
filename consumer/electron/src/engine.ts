@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 
 const require = createRequire(import.meta.url);
@@ -39,7 +39,35 @@ export interface EngineSpec {
   prefix: string[];
 }
 
-export function homeDir(): string {
+/**
+ * Resolve the harness2-morphd data directory (PRD §4.3 / FR-C15: "数据默认写
+ * %USERPROFILE%\.morphd，可用 MORPHD_HOME 或启动参数指定到 exe 同目录").
+ *
+ * Precedence: `--data-dir <path>` > `--portable` > MORPHD_HOME env > %USERPROFILE%\.morphd.
+ * Bad or missing argv values never throw — they fall through to the next option.
+ * The resolved path is threaded everywhere `home` already goes (spawnEngine sets
+ * MORPHD_HOME + `--home`, spawnHostWrapper sets MORPHD_HOME), so no registry writes,
+ * no admin rights, and no system directories are involved.
+ */
+export function homeDir(argv: readonly string[] = process.argv): string {
+  const index = argv.indexOf("--data-dir");
+  // A missing/empty value, or one that is really the next flag (e.g.
+  // `--data-dir --portable`), falls through instead of becoming a bogus path.
+  const value = index >= 0 ? String(argv[index + 1] ?? "").trim() : "";
+  if (value && !value.startsWith("--")) {
+    // Relative values resolve against the current directory.
+    return resolve(value);
+  }
+  if (argv.includes("--portable")) {
+    // USB portability: data lives next to the exe itself, so deleting the exe plus
+    // this folder leaves zero residue (G8/R6). electron-builder's portable wrapper
+    // extracts the app into a temp dir and sets PORTABLE_EXECUTABLE_DIR to the real
+    // exe's folder — prefer it over the extracted process.execPath. Under `electron .`
+    // in dev, execPath is the node_modules electron binary, so the folder lands next
+    // to that binary — acceptable; the flag targets the packaged portable exe.
+    const exeDir = process.env.PORTABLE_EXECUTABLE_DIR?.trim() || dirname(process.execPath);
+    return join(exeDir, "morphd-data");
+  }
   return process.env.MORPHD_HOME?.trim() || join(homedir(), ".morphd");
 }
 

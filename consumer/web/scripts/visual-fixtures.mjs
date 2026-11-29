@@ -10,18 +10,27 @@ import {
   closeSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 export const isWindows = process.platform === "win32";
+// C.5/C.6: evidence must label the version verified — read it from the web package
+// instead of pinning a literal that silently goes stale on every bump.
+export const appVersion = (() => {
+  try {
+    const file = fileURLToPath(new URL("../package.json", import.meta.url));
+    return JSON.parse(readFileSync(file, "utf8")).version || "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+})();
 const repoTenV = join(repoRoot, ".venv-win", "Scripts", "python.exe");
 export const pythonExe =
   process.env.MORPHD_VISUAL_PYTHON?.trim() ||
@@ -59,7 +68,11 @@ export function makeRunRoot() {
         "Run it from PowerShell/CMD on Windows (WSL can edit the repo, not host the browser).",
     );
   }
-  const root = mkdtempSync(join(tmpdir(), "morphd-visual-"));
+  // Deterministic run root: several pages render the fixture paths, so a random
+  // mkdtemp suffix would make every screenshot hash differ run to run.
+  const root = join(tmpdir(), "morphd-visual-run");
+  rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+  mkdirSync(root, { recursive: true });
   const home = join(root, "home");
   const blankHome = join(root, "blank-home");
   mkdirSync(home, { recursive: true });
@@ -124,8 +137,9 @@ export function seedVisualHome(home) {
     "Write-Output 'visual fixture check'\n",
   );
 
-  // ProjectManager.project_id: sha256(resolved root)[:12]
-  const projectId = `proj_${sha256(resolve(project)).slice(0, 12)}`;
+  // App-side ids are sha256(resolved root)[:12]; the fixture pins a constant id so
+  // screenshot hashes stay deterministic regardless of where the run root lives.
+  const projectId = "proj_visual000000";
   const providerId = "p_visual";
   const modelRef = `${providerId}/gpt-5-mini`;
   const created = isoDaysAgo(8);
@@ -243,7 +257,7 @@ export function seedVisualHome(home) {
     install_dir: dirname(fakeExecutable),
     config_dir: dirs.dshConfig,
     project_root: project,
-    adapter_version: "0.5.0",
+    adapter_version: appVersion,
     integration: "wrapper",
     wrapper: fakeExecutable,
     identity: "deepseek",
@@ -255,7 +269,7 @@ export function seedVisualHome(home) {
   };
   writeJson(join(home, "install.json"), {
     version: 1,
-    app_version: "0.5.0",
+    app_version: appVersion,
     platform: "win32-x64",
     hosts: [hostRecord],
   });

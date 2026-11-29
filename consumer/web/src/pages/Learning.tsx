@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api } from "../api";
 import {
+  Badge,
   Button,
   ConfirmDialog,
   ErrorBanner,
@@ -14,9 +15,18 @@ import {
   Select,
   Toggle,
 } from "../components/UI";
-import { formatMoney, useL, useLang } from "../i18n";
+import { buildProjectPayload, type ProjectFormValues } from "../project-editor";
+import { formatMoney, timeAgo, useL, useLang } from "../i18n";
 import { useApp } from "../state";
 import type { ProjectSettings, Settings } from "../types";
+
+const KIND_LABELS: Record<string, { zh: string; en: string }> = {
+  instruction: { zh: "说明书", en: "Instructions" },
+  skill: { zh: "技能", en: "Skill" },
+  script: { zh: "脚本", en: "Script" },
+  agent: { zh: "子 Agent", en: "Sub-agent" },
+  other: { zh: "其他", en: "Other" },
+};
 
 const APPETITE_LIMITS = {
   conservative: { files: 1, lines: 30, zh: "只动现有说明书，不新建脚本。", en: "Only the existing instruction file; no new scripts." },
@@ -42,6 +52,7 @@ export function Learning() {
   const [confirmAppetite, setConfirmAppetite] = useState<Settings["change_appetite"] | null>(null);
   const [projectEditor, setProjectEditor] = useState<ProjectSettings | null>(null);
   const [busy, setBusy] = useState(false);
+  const [muteBusy, setMuteBusy] = useState(false);
   const electron = Boolean((window as unknown as { morphd?: unknown }).morphd);
 
   if (!settings) return null;
@@ -131,7 +142,7 @@ export function Learning() {
     try {
       const result = await api.resume();
       await app.refreshAll(true);
-      const skipped = Number((result as { state?: { last_vacation_skipped?: number } }).state?.last_vacation_skipped || 0);
+      const skipped = api.vacationSkipped(result);
       app.toast(
         "ok",
         skipped > 0 ? `自动学习已恢复；休假期间未分析 ${skipped} 次会话` : "自动学习已恢复",
@@ -158,9 +169,59 @@ export function Learning() {
     }
   };
 
+  // FR-C13 / §5.9: "不再建议此类" mutes kinds/projects via attention. The engine
+  // suppresses presentation; this list lets the user see and undo each mute. Unmute
+  // is posted through the existing feedback endpoint on one of the project's
+  // candidates with reason "unmute_kind" (+kind) or "unmute_project".
+  const unmute = async (
+    projectId: string,
+    reason: "unmute_kind" | "unmute_project",
+    kind?: string,
+  ) => {
+    const candidate = app.candidates.find((item) => item.project_id === projectId);
+    if (!candidate) {
+      app.toast(
+        "warn",
+        "需要该项目的一条建议才能解除静音",
+        "A suggestion from this project is needed to unmute it",
+      );
+      return;
+    }
+    setMuteBusy(true);
+    try {
+      await api.feedback(candidate.id, reason, "", kind ? { kind } : {});
+      await app.refreshAll(true);
+      app.toast(
+        "ok",
+        reason === "unmute_project" ? "已恢复此项目的建议提示" : "已恢复该类建议",
+        reason === "unmute_project" ? "Project presentation restored" : "That suggestion kind is restored",
+      );
+    } catch (caught) {
+      setError(caught);
+      app.handleError(caught);
+    } finally {
+      setMuteBusy(false);
+    }
+  };
+
   const limits = APPETITE_LIMITS[settings.change_appetite];
   const quiet = settings.cadence.quiet_hours;
   const learning = app.status?.learning;
+  // R5 / §5.9: display the EFFECTIVE auto-apply from the engine (GET /api/status
+  // learning block), not the raw persisted flag. At Assistant + widened appetite the
+  // engine pauses auto-apply even though settings.auto_apply stays true.
+  const effectiveAutoApply = learning ? learning.auto_apply : settings.auto_apply;
+  const autoApplyPausedByAppetite =
+    effectiveAutoApply === false && settings.auto_apply && settings.trust_level === "assistant";
+  const mutedRows = (app.status?.feedback?.prompts || [])
+    .map((prompt) => ({
+      projectId: prompt.project_id,
+      project: app.projects.find((item) => item.id === prompt.project_id),
+      kinds: prompt.suppressed_kinds || [],
+      quietUntil: prompt.quiet_until || null,
+      projectMuted: Boolean(prompt.project_muted),
+    }))
+    .filter((row) => row.kinds.length > 0 || row.projectMuted || row.quietUntil);
 
   return (
     <>
@@ -270,8 +331,12 @@ export function Learning() {
               {limits.files} / {limits.lines}
             </div>
             <div className="fact">
-              <strong>{l("自动应用", "Auto-apply")}</strong>
-              {settings.auto_apply ? l("已开启", "On") : l("关闭", "Off")}
+              <strong>{l("自动应用（生效）", "Auto-apply (effective)")}</strong>
+              {effectiveAutoApply
+                ? l("已开启", "On")
+                : autoApplyPausedByAppetite
+                  ? l("已暂停（助手等级 + 非保守幅度）", "Paused (Assistant + widened appetite)")
+                  : l("关闭", "Off")}
             </div>
           </div>
           <InfoNote tone="warn" icon="shield">
@@ -292,13 +357,28 @@ export function Learning() {
             checked={settings.auto_apply}
             onChange={setAutoApply}
             label={l("自动应用通过安全扫描的建议", "Auto-apply suggestions that pass the safety scan")}
-            hint={l(
-              "助手等级只自动应用保守幅度下的说明书改动；自动驾驶始终使用保守幅度。",
-              "Assistant auto-applies only instruction changes at conservative appetite; autopilot always uses conservative appetite.",
-            )}
+            hint={
+              autoApplyPausedByAppetite
+                ? l(
+                    "已保存开启，但当前助手等级 + 非保守幅度下会自动应用已暂停：只生成建议，等风险最高的说明书保守改动。",
+                    "Saved as on, but auto-apply is paused at Assistant with a widened appetite: it only generates suggestions; auto-apply stays limited to conservative instruction changes.",
+                  )
+                : l(
+                    "助手等级只自动应用保守幅度下的说明书改动；自动驾驶始终使用保守幅度。",
+                    "Assistant auto-applies only instruction changes at conservative appetite; autopilot always uses conservative appetite.",
+                  )
+            }
             disabled={settings.trust_level === "observer" || settings.trust_level === "advisor"}
             disabledReason={l("先把信任等级切到“助手”或“自动驾驶”。", "Switch trust to Assistant or Autopilot first.")}
           />
+          {autoApplyPausedByAppetite ? (
+            <InfoNote tone="warn" icon="shield">
+              {l(
+                "生效状态：自动应用已暂停（幅度非保守）。把变更幅度调回“保守”即会恢复自动应用低风险说明书改动。",
+                "Effective state: auto-apply is paused because the appetite is widened. Return the change appetite to Conservative and low-risk instruction changes will auto-apply again.",
+              )}
+            </InfoNote>
+          ) : null}
           <div className="grid-3">
             <Field label={l("试用会话数", "Trial sessions")} htmlFor="trial-sessions">
               <Input
@@ -663,7 +743,11 @@ export function Learning() {
                   <span className="list-title">{project.domain} · {project.id}</span>
                   <span className="sub mono wrap-anywhere">{project.root}</span>
                   <span className="sub">
-                    {project.enabled ? l("自动学习开启", "Learning on") : l("自动学习关闭", "Learning off")} ·{" "}
+                    {project.never_learn
+                      ? l("永不学习", "Never learn")
+                      : project.enabled
+                        ? l("自动学习开启", "Learning on")
+                        : l("自动学习关闭", "Learning off")}{" "}·{" "}
                     {project.sensitive ? l("敏感项目", "Sensitive") : l("普通项目", "Normal")} ·{" "}
                     {project.local_only ? l("仅本地模型", "Local only") : l("允许云端", "Cloud allowed")}
                     {project.excluded_globs.length ? ` · ${l("排除", "excluded")} ${project.excluded_globs.length}` : ""}
@@ -678,6 +762,69 @@ export function Learning() {
             ))}
           </div>
         )}
+      </Section>
+
+      <Section
+        title={l("已静音的建议类型", "Muted suggestion kinds")}
+        subtitle={l(
+          "“不再建议此类”或“静音项目”后，这些内容只静默创建、不在首页/历史主收件箱展示；这里可随时恢复。",
+          "After “not this kind” or “mute project”, these are created silently and hidden from the Home/History inbox; restore them here anytime.",
+        )}
+      >
+        {mutedRows.length === 0 ? (
+          <p className="sub">{l("还没有被静音的类型或项目。", "No muted kinds or projects yet.")}</p>
+        ) : (
+          <div className="list">
+            {mutedRows.map((row) => (
+              <div className="list-item" key={row.projectId || "default"}>
+                <div className="list-main">
+                  <span className="list-title wrap-anywhere">
+                    {row.project?.domain || row.projectId || l("默认项目", "Default project")}
+                  </span>
+                  <div className="row">
+                    {row.projectMuted ? (
+                      <Badge variant="dashed">{l("项目已静音", "Project muted")}</Badge>
+                    ) : null}
+                    {row.quietUntil ? (
+                      <Badge variant="dashed">
+                        {l("提示安静至", "Quiet until")} {timeAgo(row.quietUntil, lang)}
+                      </Badge>
+                    ) : null}
+                    {row.kinds.map((kind) => (
+                      <Badge key={kind} variant="dashed">
+                        {KIND_LABELS[kind]?.[lang] || kind}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+                <div className="list-actions">
+                  {row.kinds.map((kind) => (
+                    <Button
+                      key={kind}
+                      size="sm"
+                      variant="ghost"
+                      disabled={muteBusy}
+                      onClick={() => void unmute(row.projectId, "unmute_kind", kind)}
+                    >
+                      {l(`恢复“${KIND_LABELS[kind]?.[lang] || kind}”`, `Restore ${KIND_LABELS[kind]?.[lang] || kind}`)}
+                    </Button>
+                  ))}
+                  {row.projectMuted ? (
+                    <Button size="sm" variant="ghost" disabled={muteBusy} onClick={() => void unmute(row.projectId, "unmute_project")}>
+                      {l("恢复此项目", "Restore project")}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        <InfoNote icon="spark">
+          {l(
+            "静音只影响展示，不影响分析与预算；恢复后新的此类建议会重新进入待看。",
+            "Muting only affects presentation, never analysis or budget. After restoring, new suggestions of that kind return to the inbox.",
+          )}
+        </InfoNote>
       </Section>
 
       {confirmAuto ? (
@@ -729,7 +876,7 @@ export function Learning() {
 
       {confirmAppetite ? (
         <ConfirmDialog
-          title={l("扩大自动改动范围？", "Widen automatic changes?")}
+          title={l("扩大建议生成范围？", "Widen suggestion generation?")}
           confirmLabel={l("确认幅度", "Confirm")}
           onConfirm={async () => {
             setBusy(true);
@@ -740,7 +887,7 @@ export function Learning() {
             setBusy(false);
             if (ok) {
               setConfirmAppetite(null);
-              app.toast("ok", "变更幅度已更新", "Change appetite updated");
+              app.toast("ok", "变更幅度已更新；自动应用暂停直到调回保守", "Change appetite updated; auto-apply pauses until Conservative");
             }
           }}
           onClose={() => setConfirmAppetite(null)}
@@ -748,8 +895,8 @@ export function Learning() {
         >
           <p>
             {l(
-              `在“助手”等级下选择${confirmAppetite === "balanced" ? "均衡" : "大胆"}幅度，低风险改动会自动应用的范围会扩大。`,
-              `At the Assistant level, choosing ${confirmAppetite} widens what can auto-apply.`,
+              "在助手等级下选择均衡/大胆幅度，可生成的建议范围会扩大（更多文件与行数），但自动应用仍只覆盖保守幅度的说明书改动——幅度一旦调宽，自动应用会暂停，改回“保守”即恢复。",
+              "At the Assistant level, Balanced/Bold widens what can be generated as suggestions (more files/lines). Auto-apply stays limited to conservative instruction changes, so it pauses while the appetite is widened and resumes on Conservative.",
             )}
           </p>
           <p className="sub">
@@ -787,13 +934,36 @@ function ProjectEditor({
 }) {
   const app = useApp();
   const l = useL();
-  const [form, setForm] = useState({
-    enabled: project.enabled,
+  const lang = useLang();
+  const globalBudget = app.settings?.budget || { monthly_usd: 0, per_session_usd: 0, per_job_usd: 0 };
+  const globalWeeklyCap = app.settings?.cadence.weekly_cap ?? 2;
+
+  // PRD §5.8 / contract C.4.2: per-project budget and frequency are completable in
+  // the UI. Budget fields stay blank to inherit the current/project value; any entered
+  // value is clamped to at most the global limit (预算只能收紧 / tighten-only), which the
+  // engine re-validates on PUT /api/projects/{id}.
+  const [form, setForm] = useState<ProjectFormValues>({
+    enabled: project.enabled && !project.never_learn,
+    never_learn: Boolean(project.never_learn),
     sensitive: project.sensitive,
     local_only: project.local_only,
     domain: project.domain,
     retention_days: project.retention_days,
     excluded: project.excluded_globs.join("\n"),
+    monthly: project.budget?.monthly_usd != null ? String(project.budget.monthly_usd) : "",
+    perSession: project.budget?.per_session_usd != null ? String(project.budget.per_session_usd) : "",
+    perJob: project.budget?.per_job_usd != null ? String(project.budget.per_job_usd) : "",
+    weeklyCap: project.cadence?.weekly_cap != null ? String(project.cadence.weekly_cap) : "",
+    quietMode:
+      project.cadence?.quiet_hours === undefined
+        ? "inherit"
+        : project.cadence.quiet_hours === null
+          ? "off"
+          : "on",
+    quietStart: project.cadence?.quiet_hours?.[0] || "22:00",
+    quietEnd: project.cadence?.quiet_hours?.[1] || "08:00",
+    trust: project.trust_level || "inherit",
+    appetite: project.change_appetite || "inherit",
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -802,17 +972,7 @@ function ProjectEditor({
     setBusy(true);
     setError(null);
     try {
-      await api.saveProject(project.id, {
-        enabled: form.enabled,
-        sensitive: form.sensitive,
-        local_only: form.local_only,
-        domain: form.domain || "general",
-        retention_days: form.retention_days,
-        excluded_globs: form.excluded
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean),
-      });
+      await api.saveProject(project.id, buildProjectPayload(form, globalBudget, globalWeeklyCap, project));
       await onSaved();
     } catch (caught) {
       setError(caught);
@@ -822,11 +982,17 @@ function ProjectEditor({
     }
   };
 
+  const set = (next: Partial<ProjectFormValues>) => setForm((current) => ({ ...current, ...next }));
+  const monthlyCeil = globalBudget.monthly_usd;
+  const sessionCeil = globalBudget.per_session_usd;
+  const jobCeil = globalBudget.per_job_usd;
+
   return (
     <Modal
       title={l("项目设置", "Project settings")}
       subtitle={project.root}
       onClose={onClose}
+      wide
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={busy}>
@@ -840,23 +1006,101 @@ function ProjectEditor({
     >
       {error ? <ErrorBanner error={app.handleError(error)} /> : null}
       <Field label={l("领域（用于隔离经验与试用基线）", "Domain (isolates experience and trial baselines)")} htmlFor="project-domain">
-        <Input id="project-domain" value={form.domain} onChange={(event) => setForm({ ...form, domain: event.target.value })} />
+        <Input id="project-domain" value={form.domain} onChange={(event) => set({ domain: event.target.value })} />
       </Field>
-      <Toggle checked={form.enabled} onChange={(next) => setForm({ ...form, enabled: next })} label={l("自动学习此项目", "Automatic learning for this project")} />
+      <Toggle
+        checked={form.enabled}
+        onChange={(next) => set({ enabled: next })}
+        label={l("自动学习此项目", "Automatic learning for this project")}
+        disabled={form.never_learn}
+        disabledReason={l("已开启“永不学习此项目”。", "Never learn this project is on.")}
+      />
+      <Toggle
+        checked={form.never_learn}
+        onChange={(next) => set({ never_learn: next, enabled: next ? false : form.enabled })}
+        label={l("永不学习此项目", "Never learn this project")}
+        hint={l("绝对屏蔽：即使手动也不会分析或建议此项目。", "Absolute block: no automatic or manual analysis or suggestions for this project.")}
+      />
       <Toggle
         checked={form.sensitive}
-        onChange={(next) => setForm({ ...form, sensitive: next })}
+        onChange={(next) => set({ sensitive: next })}
         label={l("敏感项目", "Sensitive project")}
         hint={l("开启后关闭自动学习；只能手动触发，且发送前必须预览。", "Turns off automatic learning; only manual analysis with preview.")}
       />
       <Toggle
         checked={form.local_only}
-        onChange={(next) => setForm({ ...form, local_only: next })}
+        onChange={(next) => set({ local_only: next })}
         label={l("此项目仅使用本地模型", "Local models only for this project")}
         hint={l("阻止任何云端模型接触该项目内容。", "No cloud model may see this project's content.")}
       />
+
+      <div className="grid-3">
+        <Field label={l("项目月度上限（美元）", "Project monthly limit (USD)")} hint={l(`留空继承；上限 ${formatMoney(monthlyCeil, lang)}。`, `Blank to inherit; max ${formatMoney(monthlyCeil, lang)}.`)} htmlFor="project-budget-monthly">
+          <Input id="project-budget-monthly" type="number" min={0} step="0.5" value={form.monthly} placeholder={String(monthlyCeil)} onChange={(event) => set({ monthly: event.target.value })} />
+        </Field>
+        <Field label={l("项目单会话上限（美元）", "Project per-session (USD)")} hint={l(`留空继承；上限 ${formatMoney(sessionCeil, lang)}。`, `Blank to inherit; max ${formatMoney(sessionCeil, lang)}.`)} htmlFor="project-budget-session">
+          <Input id="project-budget-session" type="number" min={0} step="0.1" value={form.perSession} placeholder={String(sessionCeil)} onChange={(event) => set({ perSession: event.target.value })} />
+        </Field>
+        <Field label={l("项目单次上限（美元）", "Project per-analysis (USD)")} hint={l(`留空继承；上限 ${formatMoney(jobCeil, lang)}。`, `Blank to inherit; max ${formatMoney(jobCeil, lang)}.`)} htmlFor="project-budget-job">
+          <Input id="project-budget-job" type="number" min={0} step="0.1" value={form.perJob} placeholder={String(jobCeil)} onChange={(event) => set({ perJob: event.target.value })} />
+        </Field>
+      </div>
+      <p className="sub">
+        {l(
+          "项目预算只能收紧（≤ 全局）；超出会被自动夹到全局上限，服务端也会再次校验。",
+          "Project budget is tighten-only (at most the global limit); larger values are clamped and re-validated by the engine.",
+        )}
+      </p>
+
+      <div className="grid-2">
+        <Field label={l("项目每周主动上限", "Project weekly proactive cap")} hint={l(`留空继承；上限 ${globalWeeklyCap}。`, `Blank to inherit; max ${globalWeeklyCap}.`)} htmlFor="project-weekly">
+          <Select id="project-weekly" value={form.weeklyCap} onChange={(event) => set({ weeklyCap: event.target.value })}>
+            <option value="">{l("继承全局", "Inherit global")}</option>
+            {Array.from({ length: Math.max(1, globalWeeklyCap + 1) }, (_, index) => (
+              <option key={index} value={index}>
+                {index === 0 ? l("不主动展示", "No proactive display") : index}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Field label={l("项目静默时段", "Project quiet hours")} htmlFor="project-quiet">
+          <Select id="project-quiet" value={form.quietMode} onChange={(event) => set({ quietMode: event.target.value as ProjectFormValues["quietMode"] })}>
+            <option value="inherit">{l("继承全局", "Inherit global")}</option>
+            <option value="on">{l("使用自定义时段", "Use a custom window")}</option>
+            <option value="off">{l("本项目不静默", "Never quiet for this project")}</option>
+          </Select>
+        </Field>
+      </div>
+      {form.quietMode === "on" ? (
+        <div className="quiet-row">
+          <Input type="time" aria-label={l("静默开始", "Quiet start")} value={form.quietStart} onChange={(event) => set({ quietStart: event.target.value })} />
+          <span aria-hidden="true">—</span>
+          <Input type="time" aria-label={l("静默结束", "Quiet end")} value={form.quietEnd} onChange={(event) => set({ quietEnd: event.target.value })} />
+        </div>
+      ) : null}
+
+      <div className="grid-2">
+        <Field label={l("信任等级覆盖", "Trust level override")} hint={l("留“继承”则使用全局等级。", "Keep Inherit to use the global level.")} htmlFor="project-trust">
+          <Select id="project-trust" value={form.trust} onChange={(event) => set({ trust: event.target.value })}>
+            <option value="inherit">{l("继承全局", "Inherit global")}</option>
+            <option value="observer">{l("观察", "Observer")}</option>
+            <option value="advisor">{l("顾问", "Advisor")}</option>
+            <option value="assistant">{l("助手", "Assistant")}</option>
+            <option value="autopilot">{l("自动驾驶", "Autopilot")}</option>
+          </Select>
+        </Field>
+        <Field label={l("变更幅度覆盖", "Change appetite override")} hint={l("更宽幅度不会放大自动应用；助手等级会自动暂停。", "A wider appetite never widens auto-apply; Assistant pauses it.")} htmlFor="project-appetite">
+          <Select id="project-appetite" value={form.appetite} onChange={(event) => set({ appetite: event.target.value })}>
+            <option value="inherit">{l("继承全局", "Inherit global")}</option>
+            <option value="conservative">{l("保守", "Conservative")}</option>
+            <option value="balanced">{l("均衡", "Balanced")}</option>
+            <option value="bold">{l("大胆", "Bold")}</option>
+          </Select>
+        </Field>
+      </div>
+
       <Field label={l("数据保留（天）", "Retention (days)")} htmlFor="project-retention">
-        <Select id="project-retention" value={form.retention_days} onChange={(event) => setForm({ ...form, retention_days: Number(event.target.value) })}>
+        <Select id="project-retention" value={form.retention_days} onChange={(event) => set({ retention_days: Number(event.target.value) })}>
           <option value={7}>{l("7 天", "7 days")}</option>
           <option value={30}>{l("30 天", "30 days")}</option>
           <option value={90}>{l("90 天", "90 days")}</option>
@@ -872,7 +1116,7 @@ function ProjectEditor({
           id="project-excluded"
           className="input textarea"
           value={form.excluded}
-          onChange={(event) => setForm({ ...form, excluded: event.target.value })}
+          onChange={(event) => set({ excluded: event.target.value })}
           spellCheck={false}
         />
       </Field>

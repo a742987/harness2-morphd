@@ -127,6 +127,13 @@ if (-not (Test-Path -LiteralPath $statusPath)) {
     }
 }
 
+# 4. PRD v0.6 / FR-C15: the install-free portable exe is a required release
+# artifact; the NSIS installer is optional and never fails verification.
+$portablePath = Join-Path $dir "electron\harness2-morphd-portable.exe"
+if (-not (Test-Path -LiteralPath $portablePath -PathType Leaf)) {
+    $failures += "required desktop artifact missing: electron/harness2-morphd-portable.exe"
+}
+
 if ($failures.Count -gt 0) {
     $failures | ForEach-Object { Write-Host "FAIL: $_" -ForegroundColor Red }
     exit 1

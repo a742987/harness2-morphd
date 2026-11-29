@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { api } from "../api";
 import { ProviderForm } from "../components/ProviderForm";
+import { estimateCostRange, providerTestCapUsd } from "../pricing";
 import {
   Badge,
   Button,
@@ -55,6 +56,7 @@ export function Models() {
   const [editing, setEditing] = useState<Provider | null>(null);
   const [deleting, setDeleting] = useState<Provider | null>(null);
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
+  const [revokeKey, setRevokeKey] = useState<Provider | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ provider: string; result: ProviderTestResult } | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -65,14 +67,20 @@ export function Models() {
   const catalog = app.providers?.catalog || [];
   const presets = app.providers?.presets || {};
   const presetProvider: Record<string, string> = { frugal: "deepseek", balanced: "openai", quality: "anthropic", local: "ollama" };
-  const perCallEstimate = (id: string): string => {
-    const item = catalog.find((entry) => entry.id === id);
-    const price = item?.price;
-    if (!price || !item) return "";
-    const usd = (20000 * price.input_per_million + 4000 * price.output_per_million) / 1_000_000;
-    return l(`约 ${formatMoney(usd, lang)} / 次（估算）`, `~${formatMoney(usd, lang)} / run (est.)`);
-  };
   const settings = app.settings;
+  // PRD §9: presets show the cost RANGE (2k–60k input window), not a single figure.
+  const costRangeEstimate = (id: string): string => {
+    const item = catalog.find((entry) => entry.id === id);
+    const range = estimateCostRange(item?.price);
+    if (!range) return l("价格未确认，分析不会启动", "Price unconfirmed; analysis will not start");
+    const [low, high] = range;
+    return l(
+      `预计 ${formatMoney(low, lang)}–${formatMoney(high, lang)} / 次分析（估算）`,
+      `Est. ${formatMoney(low, lang)}–${formatMoney(high, lang)} / analysis`,
+    );
+  };
+  const catalogDataPolicy = (id: string): string =>
+    catalog.find((entry) => entry.id === id)?.data_policy || "";
   const options = useMemo(() => {
     const items = [{ value: "", label: l("未选择", "Not set") }];
     for (const provider of providers) {
@@ -175,6 +183,24 @@ export function Models() {
     }
   };
 
+  // Contract: PUT /api/providers/{id} with clear_key revokes the key, keeps provider.
+  const doRevoke = async () => {
+    if (!revokeKey) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.revokeProviderKey(revokeKey.id);
+      await app.refreshData();
+      app.toast("ok", "已撤销 Key，服务商配置保留", "Key revoked; provider configuration kept");
+      setRevokeKey(null);
+    } catch (caught) {
+      setError(caught);
+      app.handleError(caught);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const unlock = async () => {
     setBusy(true);
     setError(null);
@@ -240,7 +266,11 @@ export function Models() {
                 {" · "}
                 {catalog.find((item) => item.id === presetProvider[preset])?.model || presets[preset]?.provider || ""}
               </p>
-              <p className="small">{perCallEstimate(presetProvider[preset])}</p>
+              <p className="small">{costRangeEstimate(presetProvider[preset])}</p>
+              {/* PRD §9: preset must state "数据会发给谁" (data recipient). */}
+              <p className="small">
+                {l("数据发给", "Data goes to")}: {catalogDataPolicy(presetProvider[preset]) || l("该服务商直接端点", "that provider's endpoint directly")}
+              </p>
             </button>
           ))}
         </div>
@@ -286,9 +316,16 @@ export function Models() {
                       <div className="provider-id">{provider.id} · {provider.protocol}</div>
                     </div>
                   </div>
-                  <Badge variant={provider.local ? "accent" : "outline"}>
-                    {provider.local ? l("本地", "Local") : l("云端", "Cloud")}
-                  </Badge>
+                  <div className="row">
+                    {provider.recursion_ok === false ? (
+                      <Badge variant="dashed">
+                        {l("不适合递归（仅可用于判分/展示）", "Not suitable for recursion (judge/display only)")}
+                      </Badge>
+                    ) : null}
+                    <Badge variant={provider.local ? "accent" : "outline"}>
+                      {provider.local ? l("本地", "Local") : l("云端", "Cloud")}
+                    </Badge>
+                  </div>
                 </div>
                 <div className="stack-sm">
                   <div className="spread">
@@ -320,9 +357,21 @@ export function Models() {
                   <Button size="sm" variant="ghost" icon="wifi" onClick={() => void test(provider)} loading={testingId === provider.id}>
                     {l("测试连接", "Test")}
                   </Button>
+                  {/* Show the tiny test budget cap BEFORE the test runs (min(per_job, $0.05)). */}
+                  <span className="small">
+                    {l(
+                      `测试上限 ≤ ${formatMoney(providerTestCapUsd(settings?.budget.per_job_usd), lang)}`,
+                      `Test cap ≤ ${formatMoney(providerTestCapUsd(settings?.budget.per_job_usd), lang)}`,
+                    )}
+                  </span>
                   <Button size="sm" variant="ghost" icon="advanced" onClick={() => setEditing(provider)}>
                     {l("编辑", "Edit")}
                   </Button>
+                  {provider.has_key ? (
+                    <Button size="sm" variant="ghost" icon="key" onClick={() => setRevokeKey(provider)}>
+                      {l("撤销 Key", "Revoke key")}
+                    </Button>
+                  ) : null}
                   <Button size="sm" variant="ghost" icon="trash" onClick={() => setDeleting(provider)}>
                     {l("删除", "Delete")}
                   </Button>
@@ -534,6 +583,27 @@ export function Models() {
         </ConfirmDialog>
       ) : null}
 
+      {revokeKey ? (
+        <ConfirmDialog
+          title={l("撤销这个服务商的 Key？", "Revoke this provider's key?")}
+          confirmLabel={l("撤销 Key", "Revoke key")}
+          onConfirm={doRevoke}
+          onClose={() => setRevokeKey(null)}
+          danger
+          busy={busy}
+        >
+          <p>
+            {l(
+              `只从本机移除 ${revokeKey.label} 的 Key；服务商配置、模型与历史都会保留，随时可重新录入 Key。`,
+              `Removes only ${revokeKey.label}'s key from this machine. The provider, model, and history stay; you can re-enter a key anytime.`,
+            )}
+          </p>
+          <p className="sub">
+            {l("这需要第二次确认：点击“撤销 Key”后立即生效。", "This is the second confirmation; confirming revokes the key immediately.")}
+          </p>
+        </ConfirmDialog>
+      ) : null}
+
       {deleteAllOpen ? (
         <ConfirmDialog
           title={l("删除全部服务商与 Key？", "Delete all providers and keys?")}
@@ -587,10 +657,25 @@ export function Models() {
               </li>
             ))}
           </ul>
+          {testResult.result.recursion_ok === false ? (
+            <InfoNote tone="warn" icon="alert">
+              {l(
+                "该服务商不适合递归（仅可用于判分/展示）：不能作为递归提案模型。",
+                "Not suitable for recursion (judge/display only): it cannot serve as the recursive proposer model.",
+              )}
+            </InfoNote>
+          ) : null}
           <p className="sub">
             {l("延迟", "Latency")}: {testResult.result.latency_ms} ms · {l("测试花费", "Test cost")}:{" "}
             {formatMoney(testResult.result.estimated_cost_usd, lang)} ·{" "}
             {l("工具模式", "Tool mode")}: {String(testResult.result.tool_mode_possible)}
+          </p>
+          <p className="sub">
+            {l("JSON 模式", "JSON mode")}: {String(testResult.result.json_mode_possible)} ·{" "}
+            {l("递归能力", "Recursion")}: {testResult.result.recursion_ok === false ? l("不支持", "No") : l("支持", "Yes")} ·{" "}
+            {testResult.result.budget_cap_usd != null
+              ? l(`测试预算上限 ${formatMoney(testResult.result.budget_cap_usd, lang)}`, `Test budget cap ${formatMoney(testResult.result.budget_cap_usd, lang)}`)
+              : ""}
           </p>
         </Modal>
       ) : null}

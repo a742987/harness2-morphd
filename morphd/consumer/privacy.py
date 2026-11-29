@@ -1,4 +1,4 @@
-"""Send previews, redaction, retention, export and deletion."""
+"""Send previews, redaction, retention, export, import and deletion."""
 
 from __future__ import annotations
 
@@ -7,19 +7,87 @@ import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .. import config as engine_config
 from .. import sanitize
 from .. import store as engine_store
+from . import API_VERSION
 from .errors import ConsumerError
 from .hosts import HostManager
-from .settings import ProjectManager, SettingsManager
+from .keychain import KeyVault
+from .migrations import CURRENT_VERSION, MIGRATIONS
+from .providers import validate_provider
+from .settings import ProjectManager, SettingsManager, validate_project, validate_settings
 from .store import ConsumerStore
 from .util import excluded, is_secret_path
 
 EXPORT_FILES = ("settings", "providers", "projects", "sessions", "jobs", "candidates")
+_INSTRUCTION_BY_HOST = {"dsh": "AGENTS.md", "claude-code": "CLAUDE.md", "codex": "AGENTS.md"}
+# C.4.2: a bundle may reference a stored key via ``key_ref`` but must never carry key
+# material itself; any field whose name looks like a secret is rejected at import.
+_PLAINTEXT_KEY_PARTS = ("api_key", "apikey", "secret", "password", "token", "authorization", "credential")
+_IMPORT_RECORD_COLLECTIONS = ("projects", "sessions", "jobs", "candidates")
+_EXCLUDED_PREVIEW_LIMIT = 200
 
 
 def _session_workspace(store: ConsumerStore, session_id: str) -> Path:
     return store.home / "sessions" / session_id / "workspace"
+
+
+def sendable_harness_files(
+    store: ConsumerStore, session: dict, globs: list[str]
+) -> tuple[dict[str, str], list[str], list[dict]]:
+    """The one code path that decides which harness files are sent to the provider.
+
+    Both ``preview_payload`` (what the user sees before analysis) and the analyzer's
+    proposal seed are built from this function, so ``preview == send`` holds by
+    construction (FR-C9 / PRD §10.4). Excluded globs, secret-named files
+    (``is_secret_path`` — e.g. ``scripts/.env``, ``skills/x/.npmrc``) and files whose
+    content trips the text redaction patterns never enter the payload, and the base
+    instruction fallback is part of the preview like the rest of the payload.
+    """
+    host = str(session.get("host") or "")
+    project_root = str(session.get("project") or session.get("workspace") or "")
+    harness: dict[str, str] = {}
+    if host in _INSTRUCTION_BY_HOST:
+        try:
+            harness = HostManager(store).read_harness_tree(
+                host, project_root=project_root, include_base=False
+            )
+        except Exception:
+            harness = {}
+    files: dict[str, str] = {}
+    skipped: list[str] = []
+    file_redactions: list[dict] = []
+    for rel, text in sorted(harness.items()):
+        if excluded(rel, globs) or is_secret_path(rel):
+            skipped.append(rel)
+            continue
+        cleaned, labels = sanitize.redact_text(text)
+        if labels:
+            # Secret-bearing harness files are excluded from the request instead of being
+            # sent with placeholders that a model could copy back into the real file.
+            skipped.append(rel)
+            file_redactions.append({"path": rel, "labels": labels})
+            continue
+        files[rel] = cleaned
+    instruction = _INSTRUCTION_BY_HOST.get(host)
+    if instruction and instruction not in files:
+        # The analyzer ships the packaged base instruction when the project has none; the
+        # preview must show exactly the same content.
+        base_file = engine_config.packaged_base_harness(host) / instruction
+        if base_file.is_file():
+            try:
+                base_text = base_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                base_text = ""
+            if base_text and not excluded(instruction, globs) and not is_secret_path(instruction):
+                cleaned, labels = sanitize.redact_text(base_text)
+                if labels:
+                    skipped.append(instruction)
+                    file_redactions.append({"path": instruction, "labels": labels})
+                else:
+                    files[instruction] = cleaned
+    return files, skipped, file_redactions
 
 
 def preview_payload(store: ConsumerStore, session: dict, settings: dict) -> dict:
@@ -36,36 +104,16 @@ def preview_payload(store: ConsumerStore, session: dict, settings: dict) -> dict
     globs = list(settings.get("privacy", {}).get("excluded_globs", []) or [])
     project = ProjectManager(store).for_root(Path(session.get("project") or workspace), create=False)
     globs.extend(project.get("excluded_globs", []) or [])
-    harness: dict[str, str] = {}
-    host = str(session.get("host") or "")
-    if host in ("dsh", "claude-code", "codex"):
-        try:
-            harness = HostManager(store).read_harness_tree(
-                host, project_root=str(session.get("project") or workspace), include_base=True
-            )
-        except Exception:
-            harness = {}
-    files: dict[str, str] = {}
-    file_redactions = []
-    skipped: list[str] = []
-    for rel, text in sorted(harness.items()):
-        if excluded(rel, globs) or is_secret_path(rel):
-            skipped.append(rel)
-            continue
-        cleaned, labels = sanitize.redact_text(text)
-        if labels:
-            # Secret-bearing harness files are excluded from the request instead of being
-            # sent with placeholders that a model could copy back into the real file.
-            skipped.append(rel)
-            file_redactions.append({"path": rel, "labels": labels})
-            continue
-        files[rel] = cleaned
+    files, skipped, file_redactions = sendable_harness_files(store, session, globs)
     if workspace.is_dir():
         for path in engine_store.iter_files(workspace):
             rel = path.relative_to(workspace).as_posix()
             if excluded(rel, globs) or is_secret_path(rel):
                 skipped.append(rel)
-    skipped = skipped[:200]
+    # C.3.6: the truncated flag is real — the excluded list above the cap is dropped from
+    # the response but the preview says so instead of claiming completeness.
+    truncated = len(skipped) > _EXCLUDED_PREVIEW_LIMIT
+    skipped = sorted(set(skipped))[:_EXCLUDED_PREVIEW_LIMIT]
     turns = []
     for turn in session.get("user_turns", []) or []:
         text, labels = sanitize.redact_text(str(turn.get("text", "")))
@@ -79,7 +127,7 @@ def preview_payload(store: ConsumerStore, session: dict, settings: dict) -> dict
         "trajectory_summary": traj,
         "files": files,
         "excluded": skipped,
-        "truncated": False,
+        "truncated": truncated,
         "redactions": {
             "text": labels,
             "files": file_redactions,
@@ -145,6 +193,236 @@ def write_export(store: ConsumerStore) -> Path:
     return out
 
 
+# --- C.4.2 import: schema validation, versioned migration, conflict confirmation -------
+
+
+def _migrate_imported(payload: dict) -> dict:
+    """Run the bundle record through migrations.MIGRATIONS up to CURRENT_VERSION."""
+    version = payload.get("version", 0)
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ConsumerError("INVALID_REQUEST", "数据包记录的 version 无效。", "重新导出后再导入。")
+    if version > CURRENT_VERSION:
+        raise ConsumerError(
+            "INVALID_REQUEST",
+            "数据包来自更新版本的 harness2-morphd。",
+            "先升级应用，再导入该数据包。",
+        )
+    upgraded = payload
+    while version < CURRENT_VERSION:
+        step = MIGRATIONS.get(version)
+        if step is None:
+            raise ConsumerError(
+                "INVALID_REQUEST", f"没有从版本 {version} 迁移的路径。", "升级到匹配的版本后重试。"
+            )
+        upgraded = step(dict(upgraded))
+        next_version = upgraded.get("version")
+        if (
+            isinstance(next_version, bool)
+            or not isinstance(next_version, int)
+            or next_version <= version
+        ):
+            raise ConsumerError("INVALID_REQUEST", "迁移结果无效。", "重新导出后再导入。")
+        version = next_version
+    return upgraded
+
+
+def _reject_plaintext_key_fields(item: dict, *, where: str) -> None:
+    for key, value in item.items():
+        lowered = str(key).lower()
+        if value and any(part in lowered for part in _PLAINTEXT_KEY_PARTS) and lowered not in (
+            "key_ref",
+            "key_hint",
+            "data_policy",
+        ):
+            raise ConsumerError(
+                "INVALID_REQUEST",
+                f"数据包在 {where} 中包含了明文凭据字段 {key}。",
+                "导入只接受 key_ref；请删除明文 Key 后重试。",
+            )
+
+
+def _normalize_imported_provider(item: dict) -> dict:
+    clean = validate_provider(item, provider_id=str(item.get("id") or ""))
+    # key_ref must be the canonical ref for this provider id; anything else (foreign or
+    # hand-crafted) is dropped so an untrusted bundle can never point a provider at
+    # another provider's stored secret. The secret itself never travels in a bundle.
+    parsed = KeyVault.parse_ref(str(clean.get("key_ref") or ""))
+    if not parsed or parsed[1] != clean.get("id"):
+        clean["key_ref"] = ""
+        clean["key_hint"] = ""
+    return clean
+
+
+def import_bundle(store: ConsumerStore, bundle, *, confirm: bool = False) -> dict:
+    """Validate/migrate/merge a C.4.2 export bundle; conflicts need explicit confirm.
+
+    Non-conflicting records import on a first pass; if anything conflicts with existing
+    local data the response lists the conflicts and nothing is overwritten until the same
+    call repeats with ``confirm=True`` (which then also replaces the conflicting records).
+    """
+    if not isinstance(bundle, dict):
+        raise ConsumerError("INVALID_REQUEST", "数据包必须是 JSON 对象。", "选择之前导出的 .json 文件。")
+    version = bundle.get("version", 0)
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        raise ConsumerError("INVALID_REQUEST", "数据包缺少有效 version。", "使用应用导出的数据包。")
+    if version > CURRENT_VERSION:
+        raise ConsumerError(
+            "INVALID_REQUEST",
+            "数据包来自更新版本的 harness2-morphd。",
+            "先升级应用，再导入该数据包。",
+        )
+
+    settings_in = bundle.get("settings")
+    if settings_in is not None:
+        if not isinstance(settings_in, dict):
+            raise ConsumerError("INVALID_REQUEST", "settings 必须是对象。", "重新导出后再导入。")
+        settings_in = _migrate_imported(settings_in)
+    providers_in = bundle.get("providers")
+    if providers_in is not None:
+        if not isinstance(providers_in, dict) or not isinstance(providers_in.get("providers"), list):
+            raise ConsumerError("INVALID_REQUEST", "providers 必须是 {providers:[...]}。", "重新导出后再导入。")
+    clean_providers: list[dict] = []
+    for item in (providers_in or {}).get("providers", []) or []:
+        if not isinstance(item, dict):
+            raise ConsumerError("INVALID_REQUEST", "服务商条目必须是对象。", "重新导出后再导入。")
+        _reject_plaintext_key_fields(item, where=f"provider {item.get('id', '?')}")
+        clean_providers.append(_normalize_imported_provider(_migrate_imported(item)))
+
+    records: dict[str, list[dict]] = {}
+    for collection in _IMPORT_RECORD_COLLECTIONS:
+        raw = bundle.get(collection)
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list):
+            raise ConsumerError("INVALID_REQUEST", f"{collection} 必须是数组。", "重新导出后再导入。")
+        cleaned: list[dict] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise ConsumerError("INVALID_REQUEST", f"{collection} 条目必须是对象。", "重新导出后再导入。")
+            item = _migrate_imported(item)
+            record_id = str(item.get("id") or "")
+            try:
+                store.record_path(collection, record_id)
+            except Exception as exc:
+                raise ConsumerError(
+                    "INVALID_REQUEST", f"{collection} 中存在非法记录 ID。", "重新导出后再导入。"
+                ) from exc
+            if collection == "projects":
+                item = validate_project(item)
+            cleaned.append(item)
+        records[collection] = cleaned
+
+    current_settings = SettingsManager(store).load()
+    conflicts: list[dict] = []
+    validated_settings = None
+    if settings_in is not None:
+        try:
+            validated_settings = validate_settings(settings_in)
+        except ConsumerError as exc:
+            raise ConsumerError(
+                "INVALID_REQUEST", "数据包中的设置未通过校验。", "修正设置后重新导出。",
+                details={"code": exc.code},
+            ) from exc
+        if engine_store.payload_hash(validated_settings) != engine_store.payload_hash(current_settings):
+            conflicts.append({"path": "settings", "collection": "settings", "id": "config"})
+    existing_providers = {
+        str(p.get("id")): p for p in store.read_json(store.providers_path, default={"providers": []}).get("providers", [])
+    }
+    for provider in clean_providers:
+        existing = existing_providers.get(str(provider.get("id")))
+        if isinstance(existing, dict) and engine_store.payload_hash(existing) != engine_store.payload_hash(provider):
+            conflicts.append({"path": f"providers/{provider.get('id')}", "collection": "providers", "id": provider.get("id")})
+    for collection, items in records.items():
+        for item in items:
+            existing = store.read_record(collection, str(item.get("id")))
+            if isinstance(existing, dict) and engine_store.payload_hash(existing) != engine_store.payload_hash(item):
+                conflicts.append({"path": f"{collection}/{item.get('id')}", "collection": collection, "id": item.get("id")})
+
+    if conflicts and not confirm:
+        # Nothing is written while unresolved conflicts exist (C.4.2 conflict confirmation).
+        return {"ok": False, "conflicts": conflicts, "imported": {}}
+
+    imported: dict[str, int] = {}
+    if validated_settings is not None:
+        with store.lock("settings"):
+            store.write_json(store.config_path, validated_settings)
+        imported["settings"] = 1
+    if clean_providers:
+        merged_by_id = dict(existing_providers)
+        for provider in clean_providers:
+            merged_by_id[str(provider.get("id"))] = provider
+        store.write_json(store.providers_path, {"version": 1, "providers": list(merged_by_id.values())})
+        imported["providers"] = len(clean_providers)
+    for collection, items in records.items():
+        for item in items:
+            store.write_record(collection, str(item.get("id")), item)
+        imported[collection] = len(items)
+    store.append_log(
+        "privacy_import",
+        bundle_version=version,
+        imported=imported,
+        conflicts=len(conflicts),
+        confirmed=bool(conflicts and confirm),
+    )
+    return {"ok": True, "conflicts": conflicts, "imported": imported}
+
+
+def _purge_derived(
+    store: ConsumerStore,
+    *,
+    session_ids: set[str] | None = None,
+    job_ids: set[str] | None = None,
+    project_ids: set[str] | None = None,
+    all_refs: bool = False,
+) -> tuple[int, int]:
+    """Remove proposal-cache entries and budget-journal references of deleted records.
+
+    FR-C9 "删除后无残留": the BYOK proposal cache stores the (redacted) mission text and
+    seed tree tagged with session/job/project ids, so it must go with its source session.
+    Budget journal rows carry no content — only ids, model labels and amounts — so their
+    id references are stripped while the spend totals stay auditable and monthly
+    enforcement remains correct.
+    """
+    session_ids = {str(i) for i in session_ids or set() if str(i)}
+    job_ids = {str(i) for i in job_ids or set() if str(i)}
+    project_ids = {str(i) for i in project_ids or set() if str(i)}
+    purged = 0
+    cache_root = store.home / "runtime" / "cache" / "proposals"
+    if cache_root.is_dir():
+        for meta_path in sorted(cache_root.glob("*/meta.json")):
+            meta = engine_store.read_json(meta_path)
+            if not isinstance(meta, dict):
+                continue
+            if (
+                str(meta.get("session_id") or "") in session_ids
+                or str(meta.get("job_id") or "") in job_ids
+                or str(meta.get("project_id") or "") in project_ids
+            ):
+                shutil.rmtree(meta_path.parent, ignore_errors=True)
+                purged += 1
+    scrubbed = 0
+    journal = store.budget_journal
+    if journal.is_file() and (all_refs or session_ids or job_ids or project_ids):
+        events = engine_store.read_jsonl(journal)
+        changed = False
+        for event in events:
+            if all_refs or (
+                str(event.get("session_id") or "") in session_ids
+                or str(event.get("job_id") or "") in job_ids
+                or str(event.get("project_id") or "") in project_ids
+            ):
+                for key in ("session_id", "job_id", "project_id"):
+                    if key in event:
+                        event.pop(key, None)
+                changed = True
+                scrubbed += 1
+        if changed:
+            with store.lock("budget"):
+                text = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events)
+                engine_store.atomic_write_text(journal, text)
+    return purged, scrubbed
+
+
 def delete_scope(
     store: ConsumerStore,
     scope: str,
@@ -168,6 +446,10 @@ def delete_scope(
 
     session_ids: set[str] = set()
     candidate_ids: set[str] = set()
+    job_ids: set[str] = set()
+    project_ids: set[str] = set()
+    if scope == "project" and project_id:
+        project_ids.add(str(project_id))
     for record in sessions:
         if match(record):
             session_ids.add(str(record.get("id")))
@@ -180,6 +462,7 @@ def delete_scope(
     for record in jobs:
         if match(record) or record.get("session_id") in session_ids:
             jid = str(record.get("id"))
+            job_ids.add(jid)
             store.delete_record("jobs", jid)
             shutil.rmtree(store.home / "jobs" / jid, ignore_errors=True)
             removed["jobs"] += 1
@@ -230,6 +513,11 @@ def delete_scope(
             state.unlink()
         except FileNotFoundError:
             pass
+        removed["cache"], removed["journal"] = _purge_derived(store, all_refs=True)
+    else:
+        removed["cache"], removed["journal"] = _purge_derived(
+            store, session_ids=session_ids, job_ids=job_ids, project_ids=project_ids
+        )
     store.append_log("privacy_delete", scope=scope, removed=removed)
     return removed
 
@@ -241,6 +529,7 @@ def retention_sweep(store: ConsumerStore, *, now: datetime | None = None) -> dic
     projects = {p["id"]: p for p in ProjectManager(store).list() if p.get("id")}
     removed = {"sessions": 0, "jobs": 0, "candidates": 0}
     session_project = {}
+    deleted_session_ids: set[str] = set()
     for session in store.list_records("sessions"):
         pid = session.get("project_id")
         session_project[session.get("id")] = pid
@@ -253,6 +542,7 @@ def retention_sweep(store: ConsumerStore, *, now: datetime | None = None) -> dic
             continue
         if ended + timedelta(days=days) >= now:
             continue
+        deleted_session_ids.add(str(session.get("id")))
         store.delete_record("sessions", str(session.get("id")))
         shutil.rmtree(store.home / "sessions" / str(session.get("id")), ignore_errors=True)
         removed["sessions"] += 1
@@ -285,6 +575,11 @@ def retention_sweep(store: ConsumerStore, *, now: datetime | None = None) -> dic
                 pass
             shutil.rmtree(store.home / "candidates" / cid, ignore_errors=True)
             removed["candidates"] += 1
+    # FR-C9: expiring a session also expires its derived proposal cache and id-tagged
+    # journal rows (C.4.2 retention must not leave residue behind).
+    removed["cache"], removed["journal"] = _purge_derived(
+        store, session_ids=deleted_session_ids, job_ids=deleted_job_ids
+    )
     return removed
 
 
@@ -293,15 +588,38 @@ def diagnostics(store: ConsumerStore, *, app_version: str, host_checks: list[dic
 
     settings = SettingsManager(store).load()
     providers = ProvidersManager(store).public_providers()
+    host_versions: dict[str, str] = {}
+    try:
+        for record in HostManager(store).install_records():
+            kind = str(record.get("host") or "")
+            if kind:
+                host_versions[kind] = str(record.get("version") or "")
+    except Exception:
+        host_versions = {}
+    permission_state = store.permissions_status()
     local_checks = [
-        {"id": "permissions", "name": "存储权限", "ok": store.permissions_ok(), "detail": "当前用户可读写"},
+        {
+            "id": "permissions",
+            "name": "存储权限",
+            "ok": bool(permission_state.get("ok")),
+            "detail": str(permission_state.get("detail") or ""),
+        },
         {"id": "telemetry", "name": "遥测", "ok": not settings.get("privacy", {}).get("telemetry"), "detail": "默认关闭"},
     ]
+    # C.4.3: {versions, checks[], logs_tail}. The absolute data-directory path (which
+    # embeds the Windows username) is deliberately not part of the copy-pasteable
+    # diagnostics bundle; FR-C11 host versions ship in versions.hosts.
     return {
         "version": 1,
         "app_version": app_version,
-        "home": str(store.home),
-        "permissions_ok": store.permissions_ok(),
+        "versions": {
+            "app": app_version,
+            "api": API_VERSION,
+            "config": CURRENT_VERSION,
+            "hosts": "; ".join(f"{kind} {version}".strip() for kind, version in sorted(host_versions.items())),
+            "hosts_detail": host_versions,
+        },
+        "permissions_ok": bool(permission_state.get("ok")),
         "disk": store.disk_usage(),
         "hosts": host_checks or [],
         "checks": local_checks + list(host_checks or []),
@@ -311,7 +629,10 @@ def diagnostics(store: ConsumerStore, *, app_version: str, host_checks: list[dic
                 "label": p.get("label"),
                 "protocol": p.get("protocol"),
                 "model": p.get("model"),
-                "key_configured": bool(p.get("key_ref")),
+                # FR-C11: public_providers() strips key_ref unless include_ref=True and
+                # publishes has_key instead; reading key_ref here always reported False.
+                # (Never pass include_ref — diagnostics must not carry key refs.)
+                "key_configured": bool(p.get("has_key")),
                 "price_confirmed": bool((p.get("price") or {}).get("confirmed")),
                 "local": bool(p.get("local")),
             }

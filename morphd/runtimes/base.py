@@ -317,9 +317,9 @@ class BaseAdapter:
         return sorted({self.domain_of(t) for t in self.tasks("all")})
 
     # --- hooks for concrete runtimes ----------------------------------------------
-    def _hard_always_on_bytes(self) -> int:
-        return 0
-
+    # NOTE: ``_hard_always_on_bytes`` is defined once above (next to validate_tree); runtimes
+    # override it with their real truncation limit. A duplicate definition here silently
+    # shadowed the first one and was removed.
     def _runtime_version(self) -> str:
         raise NotImplementedError
 
@@ -434,6 +434,10 @@ class BaseAdapter:
             "substrate": self.substrate_name,
             "model": self.model,
             "runtime_version": self._runtime_version(),
+            # C.3.2: controls_hash is a required meta.json field, so it is recorded before the
+            # rollout starts; an early failure (workspace-hash or prepare error, before
+            # _run_rollout reaches its own controls update) must still carry it.
+            "controls_hash": store.payload_hash(self.controlled_variables()),
             "harness_dir": str(harness_dir) if harness_dir is not None else None,
             "harness_hash": harness_hash,
             "task_hash": task_hash,
@@ -652,10 +656,14 @@ class BaseAdapter:
             trajectory_text = self.trajectory(run_dir, obs_trunc=self.settings.obs_trunc)
         except Exception:
             trajectory_text = ""
+        # C.3.1: the workspace leak scan must run against the PRISTINE input tree (the task
+        # store's workspace, verified above before the copytree), never the post-run mutated
+        # tree — the agent's deliverables legitimately contain the expected values, and
+        # flagging those would turn a passing task into a security failure.
         leak_problems = security.assert_no_leaks(
             task.hidden_terms(),
             task.instruction,
-            workspace,
+            self.tasks_store.workspace_dir(task.task_ref),
             trajectory_text,
             leak_globs=tuple(self.spec.leak_globs),
         )

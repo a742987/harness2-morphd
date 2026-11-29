@@ -1,16 +1,20 @@
 import { useMemo, useState } from "react";
 import { api } from "../api";
-import { useL, useLang } from "../i18n";
+import { estimateCostRange } from "../pricing";
+import { formatMoney, useL, useLang } from "../i18n";
 import { useApp } from "../state";
 import type { HostCandidate, Provider } from "../types";
 import { Icon } from "../components/Icon";
 import { ProviderForm } from "../components/ProviderForm";
 import { Button, CodeBlock, ErrorBanner, Field, InfoNote, Input, Modal, Toggle } from "../components/UI";
 
+// PRD §5.1.1–5.1.3: host confirmation precedes the wizard; the wizard itself is three
+// steps — 接入模型 / 设置预算 / 隐私与开关.
 const STEPS = [
-  { zh: "找到宿主", en: "Find your host" },
-  { zh: "接入模型", en: "Connect a model" },
-  { zh: "预算与隐私", en: "Budget & privacy" },
+  { zh: "找到 Agent 工具", en: "Find your tool", wizard: false },
+  { zh: "接入模型", en: "Connect a model", wizard: true },
+  { zh: "设置预算", en: "Set the budget", wizard: true },
+  { zh: "隐私与开关", en: "Privacy & switches", wizard: true },
 ];
 
 const PRESET_MAP = {
@@ -41,6 +45,7 @@ export function Onboarding() {
   const [perJob, setPerJob] = useState(1);
   const [retention, setRetention] = useState(30);
   const [enabled, setEnabled] = useState(true);
+  const [finished, setFinished] = useState(false);
 
   const compatible = app.hosts.filter((host) => host.compatible && !host.installed);
   const installed = app.hosts.filter((host) => host.installed);
@@ -53,7 +58,24 @@ export function Onboarding() {
   const presetCopy = app.providers?.presets || {};
   const catalog = app.providers?.catalog || [];
   const providerLabel = (id: string) => catalog.find((item) => item.id === id)?.label || id;
-  const providerModel = (id: string) => catalog.find((item) => item.id === id)?.model || "";
+  const providerModel = (id: string) =>
+    catalog.find((item) => item.id === id)?.model ||
+    catalog.find((item) => item.id === id)?.default_model ||
+    "";
+  // PRD §9: preset cards show the final model + provider + cost RANGE + data recipient.
+  const presetCostRange = (id: string): string => {
+    const price = catalog.find((item) => item.id === id)?.price;
+    const range = estimateCostRange(price);
+    if (!range) return l("价格以账单为准", "Price; the bill is authoritative");
+    return l(
+      `预计 ${formatMoney(range[0], lang)}–${formatMoney(range[1], lang)}/次分析`,
+      `est. ${formatMoney(range[0], lang)}–${formatMoney(range[1], lang)} / analysis`,
+    );
+  };
+  const presetDataPolicy = (id: string): string => {
+    const entry = catalog.find((item) => item.id === id);
+    return entry?.data_policy || l("发送给该服务商的直接端点", "sent to that provider's endpoint directly");
+  };
 
   const handleError = (caught: unknown) => {
     setError(caught);
@@ -66,7 +88,7 @@ export function Onboarding() {
     try {
       await api.discoverHosts();
       await app.refreshData();
-      app.toast("ok", "已重新检查本机 Harness", "Re-scanned local Harnesses");
+      app.toast("ok", "已重新检查本机的 Agent 工具", "Re-scanned local agent tools");
     } catch (caught) {
       handleError(caught);
     } finally {
@@ -176,13 +198,20 @@ export function Onboarding() {
       } catch {
         /* the host may already be shutting down the temporary UI */
       }
-      app.dismissOnboarding();
-      app.setPage("home");
+      // §5.1.5: the finish page must tell the user to restart the host before the
+      // integration takes effect. We stop on a dedicated finish panel instead of
+      // jumping straight to Home.
+      setFinished(true);
     } catch (caught) {
       handleError(caught);
     } finally {
       setBusy(false);
     }
+  };
+
+  const enterHome = () => {
+    app.dismissOnboarding();
+    app.setPage("home");
   };
 
   return (
@@ -214,7 +243,7 @@ export function Onboarding() {
                 className={`onboarding-step ${index === step ? "is-current" : ""}`}
                 aria-current={index === step ? "step" : undefined}
               >
-                <span className="badge badge-outline">{index + 1}</span>
+                <span className="badge badge-outline">{item.wizard ? index : l("准", "0")}</span>
                 <span>{lang === "zh" ? item.zh : item.en}</span>
                 {index < step ? <Icon name="check" size={16} /> : null}
               </div>
@@ -237,7 +266,9 @@ export function Onboarding() {
       <main className="onboarding-main">
         <div className="row spread">
           <span className="badge badge-accent">
-            {l("第", "Step")} {step + 1} / 3
+            {step === 0
+              ? l("准备", "Setup")
+              : `${l("第", "Step")} ${step} / 3`}
           </span>
           <span className="small">{l("设置随时可改", "Change any setting later")}</span>
         </div>
@@ -445,6 +476,10 @@ export function Onboarding() {
                           <span className="radio-detail">
                             {providerLabel(item.provider)} · {providerModel(item.provider)}
                           </span>
+                          <span className="radio-detail">{presetCostRange(item.provider)}</span>
+                          <span className="radio-detail">
+                            {l("数据发给", "Data goes to")}: {presetDataPolicy(item.provider)}
+                          </span>
                         </span>
                       </button>
                     );
@@ -474,7 +509,7 @@ export function Onboarding() {
         {step === 2 ? (
           <section className="stack" aria-labelledby="onboard-budget">
             <div>
-              <h1 id="onboard-budget">{l("预算与隐私", "Budget & privacy")}</h1>
+              <h1 id="onboard-budget">{l("设置预算", "Set the budget")}</h1>
               <p className="sub mt-8">
                 {l(
                   "这是自动学习的三层硬上限。超限会直接停止，不会先花钱后通知。",
@@ -514,6 +549,34 @@ export function Onboarding() {
                 />
               </Field>
             </div>
+            <InfoNote icon="budget">
+              {l(
+                "未知价格不会按 0 计费；每次分析前做最坏情况预检，超过任一层上限就不启动。",
+                "An unknown price is never treated as zero; every analysis is pre-checked against the three limits before any call.",
+              )}
+            </InfoNote>
+            <div className="onboarding-nav">
+              <Button variant="ghost" onClick={() => setStep(1)}>
+                {l("上一步", "Back")}
+              </Button>
+              <Button variant="ghost" onClick={() => setStep(3)} disabled={busy}>
+                {l("下一步：隐私与开关", "Next: privacy & switches")}
+              </Button>
+            </div>
+          </section>
+        ) : null}
+
+        {!finished && step === 3 ? (
+          <section className="stack" aria-labelledby="onboard-privacy">
+            <div>
+              <h1 id="onboard-privacy">{l("隐私与开关", "Privacy & switches")}</h1>
+              <p className="sub mt-8">
+                {l(
+                  "默认本地优先：不上传遥测、不上传会话原文；发送给模型前会脱敏并提供预览。",
+                  "Local-first by default: no telemetry or full-session upload; content is redacted and previewable before sending.",
+                )}
+              </p>
+            </div>
             <div className="grid-2">
               <Field label={l("数据保留", "Data retention")} htmlFor="onboard-retention">
                 <select
@@ -540,12 +603,12 @@ export function Onboarding() {
             </div>
             <InfoNote icon="shield">
               {l(
-                "默认不上传遥测、不上传会话原文；发送给模型前会脱敏并提供预览。你的 Key 只保存在本机。",
-                "No telemetry or full-session upload by default; content is redacted and previewable before sending. Keys stay on this machine.",
+                "你的 Key 只保存在本机；默认顾问 + 保守，不自动应用、不弹系统通知。",
+                "Keys stay on this machine; Advisor + conservative by default, with no auto-apply and no system notifications.",
               )}
             </InfoNote>
             <div className="onboarding-nav">
-              <Button variant="ghost" onClick={() => setStep(1)}>
+              <Button variant="ghost" onClick={() => setStep(2)}>
                 {l("上一步", "Back")}
               </Button>
               <div className="row">
@@ -553,9 +616,34 @@ export function Onboarding() {
                   {l("看一条示例建议", "See a sample suggestion")}
                 </Button>
                 <Button onClick={finish} loading={busy} icon="check">
-                  {l("完成，进入首页", "Finish and open Home")}
+                  {l("完成", "Finish")}
                 </Button>
               </div>
+            </div>
+          </section>
+        ) : null}
+
+        {finished ? (
+          <section className="stack" aria-labelledby="onboard-finish">
+            <div>
+              <h1 id="onboard-finish">{l("设置完成", "Setup complete")}</h1>
+              <p className="sub mt-8">
+                {l(
+                  "已保存。重启宿主后生效：关闭宿主，再用适配后的入口重新打开 harness2-morphd，即可开始随宿主学习。",
+                  "Saved. Restart the host to activate: close the host, then reopen harness2-morphd through the adapted entry point to start learning alongside it.",
+                )}
+              </p>
+            </div>
+            <InfoNote tone="ok" icon="check">
+              {l(
+                "重启宿主后：会话结束才会触发分析；没信号时零成本跳过，随时可在界面调整或暂停。",
+                "After the host restarts: analysis triggers when a session ends; no signal means a zero-cost skip, and you can adjust or pause in the UI anytime.",
+              )}
+            </InfoNote>
+            <div className="onboarding-nav">
+              <Button onClick={enterHome} icon="arrow">
+                {l("进入首页", "Open Home")}
+              </Button>
             </div>
           </section>
         ) : null}
@@ -594,6 +682,39 @@ export function Onboarding() {
               label={l("改动对比", "Change comparison")}
               code={"--- a/AGENTS.md\n+++ b/AGENTS.md\n@@\n+- 修改后先运行项目检查，再报告完成。\n"}
             />
+            {/* §5.1.4: the sample must depict the apply → undo cycle (no model, no cost). */}
+            <div className="stack-sm">
+              <strong className="small">{l("应用 → 撤销 演示（不调模型、不花钱）", "Apply → undo demo (no model, no cost)")}</strong>
+              <ol className="step-list">
+                <li>
+                  <span className="badge badge-outline">1</span>
+                  <span>
+                    {l(
+                      "待看：只显示卡片与 diff，不写入任何文件。",
+                      "Inbox: the card and diff are shown; nothing is written.",
+                    )}
+                  </span>
+                </li>
+                <li>
+                  <span className="badge badge-accent">2</span>
+                  <span>
+                    {l(
+                      "点“应用”：先创建快照，再写入 AGENTS.md（下一次会话生效）。",
+                      "Apply: a snapshot is created first, then AGENTS.md is written (takes effect next session).",
+                    )}
+                  </span>
+                </li>
+                <li>
+                  <span className="badge badge-dashed">3</span>
+                  <span>
+                    {l(
+                      "点“撤销”：按快照 1 分钟内恢复到应用前，逐字节还原。",
+                      "Revert: restores the pre-apply snapshot within a minute, byte-for-byte.",
+                    )}
+                  </span>
+                </li>
+              </ol>
+            </div>
             <p className="sub">
               {l(
                 "真实建议会先显示发送预览、预计成本与快照；应用后可随时撤销。",

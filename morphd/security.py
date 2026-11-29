@@ -147,6 +147,13 @@ def scan_python(rel: str, source: str) -> list[str]:
             call = _call_name(node)
             if call.rsplit(".", 1)[-1] in {"eval", "exec"}:
                 violations.append(f"{path_line} calls dynamic execution {call}()")
+            elif (
+                call.rsplit(".", 1)[-1] == "compile"
+                and call.split(".")[0] in {"builtins", "__builtins__"}
+            ):
+                # C.3.6: builtins.compile() is the same dynamic-execution surface as eval/exec.
+                # re.compile() (and other non-builtins receivers) stays allowed.
+                violations.append(f"{path_line} calls dynamic execution {call}()")
             if (
                 call in DANGEROUS_CALLS
                 or call.startswith(NETWORK_CALL_PREFIXES)
@@ -185,6 +192,8 @@ def scan_python(rel: str, source: str) -> list[str]:
                 "write_text",
                 "write_bytes",
                 "touch",
+                "write",
+                "writelines",
             }:
                 # C.3.6: a Path write performed at import time is a module-scope side effect even
                 # when it is the value of an assignment (e.g. `p = Path("f").write_text(...)`).
@@ -286,22 +295,32 @@ def require_isolation(*, enabled: bool) -> dict:
 def assert_no_leaks(
     terms: list[str],
     instruction: str,
-    workspace: Path,
+    input_workspace: Path,
     trajectory_text: str = "",
     *,
     leak_globs: tuple[str, ...] = (),
 ) -> list[str]:
+    """Assert hidden criteria material is nowhere an agent could have read it (C.3.1).
+
+    ``input_workspace`` must be the PRISTINE task input tree (the tasks-store workspace /
+    pre-rollout baseline), never the post-run mutated tree: agent-produced deliverables
+    legitimately contain the expected values, and flagging those would turn a passing task
+    into a security failure. The instruction and trajectory scans cover everything the model
+    was actually shown.
+    """
     problems: list[str] = []
     found = sanitize.scan_forbidden_terms(instruction, terms)
     if found:
         problems.append(f"instruction exposes hidden criteria terms: {found}")
     for glob in leak_globs:
-        for path in Path(workspace).rglob(glob):
+        for path in Path(input_workspace).rglob(glob):
             if path.is_file():
-                problems.append(f"workspace contains leak path {path.relative_to(workspace)}")
-    # Hidden answers must not leak into any workspace file, not just names matched by
+                problems.append(
+                    f"workspace contains leak path {path.relative_to(input_workspace)}"
+                )
+    # Hidden answers must not leak into any input-workspace file, not just names matched by
     # leak_globs. Scan text files with a bounded size to keep the check deterministic.
-    workspace_root = Path(workspace)
+    workspace_root = Path(input_workspace)
     if workspace_root.is_dir():
         for path in sorted(workspace_root.rglob("*")):
             if not path.is_file() or path.is_symlink():
