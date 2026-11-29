@@ -10,7 +10,7 @@
     "lint": "tsc -p tsconfig.json --noEmit",
     "start": "electron .",
     "dist": "npm run build && electron-builder",
-    "test": "npm run build && node --test test/"
+    "test": "npm run build && node --test test/security.test.mjs test/packaging.test.mjs test/portable-data-dir.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.1",

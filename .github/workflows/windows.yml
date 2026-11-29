@@ -5,13 +5,16 @@ env:
 
 on:
   push:
+    # branch pushes only; tag pushes are gated by release.yml instead of re-running the matrix
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
 
 jobs:
   # Contract C.5 requires Python 3.12/3.13 and Node 20/22/24 coverage with every listed
   # stage blocking. The full blocking suite (incl. the visual matrix and the packaging
-  # smoke) runs on the primary pair Python 3.12 + Node 20; the remaining matrix cells run
+  # smoke) runs on the primary pair Python 3.12 + Node 22, the same toolchain release.yml
+  # gates on; Node 20 keeps the minimal-runtime smoke cells. The remaining matrix cells run
   # a reduced smoke (engine, consumer lint/tests, JS unit tests, Electron security tests)
   # so CI stays tractable. This compromise is documented in docs/prd-mapping.md (C.5 row);
   # the integrator may promote more cells to full runs later.
@@ -23,7 +26,7 @@ jobs:
         python-version: ["3.12", "3.13"]
         node-version: ["20", "22", "24"]
     env:
-      MORPHD_FULL_SUITE: ${{ matrix.python-version == '3.12' && matrix.node-version == '20' && '1' || '0' }}
+      MORPHD_FULL_SUITE: ${{ matrix.python-version == '3.12' && matrix.node-version == '22' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
