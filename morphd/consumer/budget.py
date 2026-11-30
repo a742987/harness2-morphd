@@ -110,14 +110,29 @@ class ConsumerBudget:
         return total
 
     def _committed(self, events: list[dict], *, session_id=None, job_id=None) -> float:
+        # A release/charge event does not always repeat the reservation's scope
+        # (session_id/job_id). Attribute it from the original reserve event, otherwise the
+        # filter below drops the release, leaves the reservation open forever, and blocks
+        # later analysis with $0 actually spent.
+        scope: dict[str, tuple] = {}
+        for event in events:
+            if event.get("event") == "reserve" and event.get("reservation"):
+                scope[str(event["reservation"])] = (event.get("session_id"), event.get("job_id"))
         open_reserves: dict[str, float] = {}
         for event in events:
             rid = event.get("reservation")
             if not rid:
                 continue
-            if session_id is not None and event.get("session_id") != session_id:
+            base = scope.get(str(rid), (None, None))
+            ev_session = event.get("session_id")
+            ev_job = event.get("job_id")
+            if ev_session is None:
+                ev_session = base[0]
+            if ev_job is None:
+                ev_job = base[1]
+            if session_id is not None and ev_session != session_id:
                 continue
-            if job_id is not None and event.get("job_id") != job_id:
+            if job_id is not None and ev_job != job_id:
                 continue
             try:
                 usd = float(event.get("usd", 0.0))

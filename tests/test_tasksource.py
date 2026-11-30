@@ -167,3 +167,34 @@ def test_import_skips_healthy_sessions(tmp_path, env):
     )
     assert result.imported == []
     assert result.skipped[0]["reason"] == "no failure signal"
+
+
+def test_import_sessions_redacts_secrets_in_contract_turns(tmp_path, env, workspace):
+    """Audit P0: transcript turns land in contract.json verbatim and are replayed to
+    every runtime — they must be redacted at import like the workspace copy is."""
+    secret = "sk-ant-api03-ThIsIsAFaKeBuTrEaL00000000"
+    events = _events(workspace, fail=True)
+    injected = False
+    for row in events:
+        if row["type"] == "user/message" and row["data"].get("id") == "u1":
+            row["data"]["content"][0]["text"] = f"Deploy with token {secret}."
+            injected = True
+    assert injected
+    sessions = tmp_path / "sessions"
+    write_session(
+        sessions / "--project--" / "sid-sec" / "session.v3.jsonl.zstd",
+        sid="sid-sec",
+        cwd=workspace,
+        events=events,
+    )
+    store_ = contract.TaskStore(env["settings"].tasks_root)
+    result = tasksource.import_sessions(
+        sessions_root=sessions, task_store=store_, domain="demo", workspace=workspace
+    )
+    assert len(result.imported) == 1
+    task = store_.get(result.imported[0])
+    joined = task.instruction + " " + " ".join(turn.text for turn in task.user_turns)
+    assert secret not in joined
+    assert "[REDACTED" in task.user_turns[0].text
+    # the openai-key pattern fires first on sk-ant- shapes; either label proves redaction ran
+    assert set(task.provenance["redaction"]) & {"anthropic-key", "openai-key"}

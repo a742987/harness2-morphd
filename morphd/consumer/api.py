@@ -204,7 +204,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     # --- plumbing -------------------------------------------------------------
     def log_message(self, fmt, *args):  # keep logs free of tokens and query strings
-        self.server_ref.service.store.append_log("http", method=self.command, path=self.path.split("?", 1)[0])
+        # A garbage request line means parse_request failed BEFORE self.command/self.path
+        # were set — this logger runs even on that path, so it must never raise itself.
+        method = getattr(self, "command", "") or "?"
+        raw_path = getattr(self, "path", "") or "?"
+        self.server_ref.service.store.append_log("http", method=method, path=raw_path.split("?", 1)[0])
 
     def _send(self, status: int, payload, *, content_type: str = "application/json", headers: dict | None = None):
         if isinstance(payload, (dict, list)):
@@ -263,9 +267,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         return hostname in _LOOPBACK_HOSTS
 
     def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
-            raise ConsumerError("INVALID_REQUEST", "请求体过大。", "缩小输入后重试。")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ConsumerError("INVALID_REQUEST", "Content-Length 无效。", "刷新页面后重试。")
+        # A negative value would reach rfile.read(-1) = read-until-EOF (unbounded body,
+        # pre-auth on /api/auth/exchange); only 0..MAX_BODY may be read.
+        if length < 0 or length > MAX_BODY:
+            raise ConsumerError("INVALID_REQUEST", "请求体过大或无效。", "缩小输入后重试。")
         raw = self.rfile.read(length) if length else b"{}"
         try:
             payload = json.loads(raw.decode("utf-8") or "{}")
@@ -333,7 +342,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
         except ConsumerError as exc:
             self._error(exc)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return
         except Exception as exc:
             self.server_ref.service.store.append_log("api_error", path=path, error=type(exc).__name__)

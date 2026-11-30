@@ -15,6 +15,60 @@ def command_line(executable: str | Path, args: list[str]) -> list[str]:
     return [exe, *args]
 
 
+class CompletedProcess:
+    """Minimal result object so callers can drop in for subprocess.run()."""
+
+    def __init__(self, args, returncode: int):
+        self.args = args
+        self.returncode = returncode
+
+
+def run_argv(
+    argv,
+    *,
+    cwd=None,
+    env=None,
+    stdin_data=None,
+    stdout=None,
+    stderr=None,
+    timeout=None,
+    text=False,
+    encoding=None,
+):
+    """subprocess.run() replacement that TREE-KILLS on timeout.
+
+    ``subprocess.run(timeout=...)`` kills only the DIRECT child on expiry. On Windows a
+    host is launched via ``cmd.exe /d /s /c host.cmd`` (see command_line), so the real
+    host process — and everything it spawned — survives as an orphan that keeps writing
+    to the workspace and consuming the user's session. That violates both the runtime
+    sandbox contract and the "no persistence beyond the host" rule. This wrapper
+    terminates the full process tree via taskkill before re-raising TimeoutExpired.
+    """
+    popen_kwargs: dict = {"cwd": cwd, "env": env, "stdout": stdout, "stderr": stderr}
+    if stdin_data is not None:
+        popen_kwargs["stdin"] = subprocess.PIPE
+    if text:
+        popen_kwargs["text"] = True
+    if encoding is not None:
+        popen_kwargs["encoding"] = encoding
+        popen_kwargs["errors"] = "replace"
+    proc = subprocess.Popen(argv, **popen_kwargs)
+    try:
+        proc.communicate(input=stdin_data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        terminate_pid(proc.pid, tree=True)
+        try:
+            proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate()
+            except (OSError, ValueError):
+                pass
+        raise
+    return CompletedProcess(argv, proc.returncode)
+
+
 def terminate_pid(pid: int | str | None, *, tree: bool = True) -> bool:
     """Terminate a process started by morphd, never an arbitrary user process."""
     try:
@@ -42,8 +96,14 @@ def terminate_pid(pid: int | str | None, *, tree: bool = True) -> bool:
         return False
 
 
-def pid_alive(pid: int | str | None) -> bool:
-    """Return whether a process id is still running without sending a signal."""
+def pid_alive(pid: int | str | None, *, image_hint: str | None = None) -> bool:
+    """Return whether a process id is still running without sending a signal.
+
+    ``image_hint`` guards against Windows PID REUSE: a crashed host leaves its
+    ``workers/<pid>.json`` behind, and once the OS recycles that pid for an unrelated
+    process, bare liveness would count it as a live worker forever (permanently blocking
+    primary election). With a hint, the recorded image name must also match.
+    """
     try:
         value = int(pid or 0)
     except (TypeError, ValueError):
@@ -61,7 +121,17 @@ def pid_alive(pid: int | str | None) -> bool:
                 timeout=10,
                 check=False,
             )
-            return str(value) in (proc.stdout or "")
+            stdout = proc.stdout or ""
+            if str(value) not in stdout:
+                return False
+            if image_hint:
+                hint = str(image_hint).lower()
+                for line in stdout.splitlines():
+                    columns = line.split('","')
+                    if len(columns) >= 2 and columns[1].strip() == str(value):
+                        return columns[0].strip().lower() == hint
+                return False
+            return True
         except (OSError, subprocess.TimeoutExpired):
             return False
     try:

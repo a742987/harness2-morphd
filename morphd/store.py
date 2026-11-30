@@ -79,6 +79,22 @@ def append_jsonl(path: Path, payload: dict) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+    missing_newline = False
+    try:
+        if path.stat().st_size > 0:
+            with open(path, "rb") as probe:
+                probe.seek(-1, os.SEEK_END)
+                missing_newline = probe.read(1) != b"\n"
+    except OSError:
+        missing_newline = False
+    if missing_newline:
+        # A crash can truncate an append mid-line and drop its trailing newline; without
+        # this repair the NEXT record merges into the broken one and read_jsonl skips BOTH
+        # — a permanent under-count against a hard budget limit. Start a clean line instead.
+        with open(path, "ab") as fh:
+            fh.write(b"\n")
+            fh.flush()
+            os.fsync(fh.fileno())
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(line)
         fh.flush()

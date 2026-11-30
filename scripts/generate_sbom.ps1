@@ -135,10 +135,10 @@ function Get-LicenseEntries {
     $license = ($Value.Trim() -replace '\s+', ' ')
     if ($license.Length -gt 120 -or $license -match '[\r\n]') { return @() }
     if ($license -match '^[A-Za-z0-9][A-Za-z0-9.+-]*$') {
-        return @([ordered]@{ license = [ordered]@{ id = $license } })
+        return ,@([ordered]@{ license = [ordered]@{ id = $license } })
     }
     if ($license -match '^[A-Za-z0-9().+\- ]+$') {
-        return @([ordered]@{ expression = $license })
+        return ,@([ordered]@{ expression = $license })
     }
     return @()
 }

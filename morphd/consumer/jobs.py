@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import queue
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -214,7 +215,13 @@ class JobRunner:
         root.mkdir(parents=True, exist_ok=True)
         engine_store.atomic_write_json(
             root / f"{self._pid}.json",
-            {"version": 1, "pid": self._pid, "started_at": _now()},
+            {
+                "version": 1,
+                "pid": self._pid,
+                "started_at": _now(),
+                # Identity guard against Windows PID reuse (see winproc.pid_alive).
+                "image": Path(sys.executable).name,
+            },
         )
 
     def _unregister_worker(self) -> None:
@@ -238,7 +245,11 @@ class JobRunner:
                 pid = int(payload.get("pid", 0)) if isinstance(payload, dict) else 0
             except (TypeError, ValueError):
                 pid = 0
-            if pid and winproc.pid_alive(pid):
+            image = str(payload.get("image") or "") if isinstance(payload, dict) else ""
+            # A stale workers/<pid>.json whose pid the OS later recycled to an unrelated
+            # process must NOT count as a live worker — that permanently blocked primary
+            # election (silent total learning stall). The recorded image name breaks ties.
+            if pid and winproc.pid_alive(pid, image_hint=image or None):
                 pids.append(pid)
             else:
                 try:
@@ -301,13 +312,20 @@ class JobRunner:
             running = self._running_id
         if running:
             self._mark_paused(running, reason="host_exit")
+        thread_alive = False
         if self._thread:
             self._thread.join(timeout=timeout)
+            thread_alive = self._thread.is_alive()
             self._thread = None
         if self._supervisor:
             self._supervisor.join(timeout=2)
             self._supervisor = None
-        self._unregister_worker()
+        # Keep the worker registration until the thread is confirmed dead; unlinking it
+        # early let another process elect itself primary alongside a live worker.
+        if not thread_alive:
+            self._unregister_worker()
+        else:
+            self.store.append_log("job_runner_stop_slow")
         self.store.append_log("job_runner_stopped")
 
     @property
@@ -933,8 +951,11 @@ class JobRunner:
                               "PROVIDER_RATE_LIMITED", "BUDGET_UNKNOWN_PRICE"):
                 self._fail(job, exc, session=session)
             elif int(job.get("attempts", 0) or 0) < 2:
+                # Release the attempt's reservation before re-queuing, or the stale
+                # committed amount keeps blocking the session/job tier until restart.
+                self._release_reservation(job)
                 job["state"] = "queued"
-                job["error"] = exc.to_dict()
+                job["error"] = self.store._redact_field_value(exc.to_dict())
                 job["updated_at"] = _now()
                 self.store.write_record("jobs", job_id, job)
                 self._push(job_id)
@@ -1013,12 +1034,17 @@ class JobRunner:
             return
         self._release_reservation(job)
         job["state"] = "failed"
-        job["error"] = exc.to_dict()
+        # Job/session records flow into the privacy export bundle, so the error text is
+        # redacted like every log field (str(exc) can carry paths or session content).
+        job["error"] = self.store._redact_field_value(exc.to_dict())
         job["updated_at"] = _now()
         self.store.write_record("jobs", str(job["id"]), job)
         if session is not None:
             session["status"] = "failed"
-            session["error"] = {"code": exc.code, "message": exc.message}
+            session["error"] = {
+                "code": exc.code,
+                "message": self.store._redact_field_value(exc.message),
+            }
             self.store.write_record("sessions", str(session["id"]), session)
         self.store.append_log("job_failed", job_id=job.get("id"), code=exc.code, message=exc.message)
 

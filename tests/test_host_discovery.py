@@ -107,6 +107,9 @@ def _isolate(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("APPDATA", str(appdata))
     monkeypatch.setenv("LOCALAPPDATA", str(appdata))
     monkeypatch.setattr(hosts_module, "_common_bin_dirs", lambda: [])
+    # CLAUDE.md: discovery tests must stub winreg — HostManager(registry=None) would
+    # otherwise enumerate the real HKCU uninstall keys and --version-probe real hosts.
+    monkeypatch.setattr(hosts_module, "winreg", None, raising=False)
     # Never consult a real running host in discovery/adaptation tests.
     monkeypatch.setattr(hosts_module, "host_running", lambda kind: False)
 
@@ -459,3 +462,15 @@ def test_each_supported_kind_gets_stable_state_fields(tmp_path, monkeypatch, kin
         assert candidate["installed_version"] == ""
         assert candidate["upgrade_available"] is False
         assert candidate["repair_required"] is False
+
+
+def test_discovery_never_falls_back_to_real_registry(tmp_path, monkeypatch):
+    """Audit P0 safety-rule regression: HostManager(registry=None) used to read the
+    real HKCU uninstall tree and --version-probe real host binaries. Both _isolate
+    and the conftest autouse fixture must keep the module-level winreg neutralized."""
+    _isolate(monkeypatch, tmp_path)
+    assert hosts_module.winreg is None
+    manager = HostManager(_store(tmp_path))
+    assert isinstance(manager.discover(force=True), list)
+    manager2 = HostManager(_store(tmp_path / "b"))
+    manager2.discover(force=True)

@@ -405,10 +405,14 @@ def test_validate_provider_requires_https_for_non_local():
     with pytest.raises(ConsumerError) as exc:
         validate_provider(_manual_payload(base_url="http://api.example.com/v1"))
     assert exc.value.code == "INVALID_REQUEST"
-    # loopback and explicitly declared local (LAN ollama etc.) may stay on http
+    # loopback may stay on http
     assert validate_provider(_manual_payload(base_url="http://127.0.0.1:11434/v1"))["local"] is True
-    lan = _manual_payload(base_url="http://192.168.5.24:11434/v1", local=True)
+    # LAN locality is derived server-side from the resolved address (RFC1918) —
+    # never from a client-asserted "local" flag, which must not survive on a public host.
+    lan = _manual_payload(base_url="http://192.168.5.24:11434/v1")
     assert validate_provider(lan)["local"] is True
+    # a public https endpoint stays server-side non-local even if the client claims local
+    assert validate_provider(_manual_payload(base_url="https://api.example.com/v1", local=True))["local"] is False
 
 
 def _manual_payload(**over) -> dict:
@@ -867,3 +871,31 @@ def test_patch_mode_whole_batch_rejected_on_unsafe_path(tmp_path):
     workspace_files = list((tmp_path / "work").rglob("AGENTS.md"))
     for found in workspace_files:
         assert found.read_text(encoding="utf-8") == "# old\n"
+
+
+def test_provider_local_flag_cannot_disable_gates():
+    """Audit P0: a client-supplied "local": true must not disable the HTTPS rule,
+    the pricing confirmation, or the data-policy ack. Locality is server-side only."""
+    import pytest as _pytest
+
+    from morphd.consumer.errors import ConsumerError
+    from morphd.consumer.providers import validate_provider
+
+    with _pytest.raises(ConsumerError) as exc:
+        validate_provider(
+            {
+                "protocol": "openai-compatible",
+                "base_url": "http://paid-cloud.example.invalid/v1",
+                "model": "gpt",
+                "local": True,
+                "price": {"input_per_million": 0.0, "output_per_million": 0.0},
+            }
+        )
+    assert exc.value.code == "INVALID_REQUEST"
+
+    ok = validate_provider(
+        {"protocol": "openai-compatible", "base_url": "http://localhost:11434/v1", "model": "m"}
+    )
+    assert ok["local"] is True
+    assert ok["price"]["confirmed"] is True
+    assert ok["data_policy_ack"] is True

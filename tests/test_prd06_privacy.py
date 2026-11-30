@@ -525,3 +525,37 @@ def test_provider_not_recursive_status_mapping():
     assert ERROR_STATUS["EGRESS_BLOCKED"] == 403
     err = ConsumerError("PROVIDER_NOT_RECURSIVE", "x", "y", status=422)
     assert err.http_status == 422
+
+
+def test_retention_forever_zero_days_is_not_collapsed_to_default(home):
+    """Audit P0: 0 means Forever — `or default` collapsed it to 30 days and swept data
+    the user explicitly chose to keep."""
+    store = ConsumerStore(home)
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat(timespec="seconds")
+    store.write_record("projects", "proj_forever", {"version": 1, "id": "proj_forever", "retention_days": 0})
+    store.write_record("projects", "proj_timed", {"version": 1, "id": "proj_timed", "retention_days": 30})
+    store.write_record(
+        "sessions", "s_forever", {"version": 1, "id": "s_forever", "project_id": "proj_forever", "ended_at": old}
+    )
+    store.write_record(
+        "sessions", "s_timed", {"version": 1, "id": "s_timed", "project_id": "proj_timed", "ended_at": old}
+    )
+    retention_sweep(store)
+    assert store.read_record("sessions", "s_forever") is not None
+    assert store.read_record("sessions", "s_timed") is None  # control: 30d still sweeps
+
+
+def test_global_retention_forever_keeps_projects_without_override(home):
+    from morphd.consumer.settings import SettingsManager
+
+    store = ConsumerStore(home)
+    manager = SettingsManager(store)
+    settings = manager.load()
+    settings["privacy"]["retention_days"] = 0
+    manager.save(settings)
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat(timespec="seconds")
+    store.write_record(
+        "sessions", "s_global", {"version": 1, "id": "s_global", "project_id": "proj_none", "ended_at": old}
+    )
+    retention_sweep(store)
+    assert store.read_record("sessions", "s_global") is not None

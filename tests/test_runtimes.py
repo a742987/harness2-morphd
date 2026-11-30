@@ -283,3 +283,87 @@ def test_dsh_render_degrades_unknown_events_not_silently_dropped():
     assert "mystery/event" in rendered
     # Known control events do not become phantom unknown markers.
     assert rendered.count("unrecognized dsh event") == 1
+
+
+def test_codex_session_id_sanitizer_blocks_flag_injection():
+    from morphd.runtimes.codex import _safe_session_id
+
+    assert _safe_session_id("--dangerously-bypass-approvals-and-sandbox") is None
+    assert _safe_session_id("-lead") is None
+    assert _safe_session_id("0195e2a1-9f7d-7abc-9def-0123456789ab") == "0195e2a1-9f7d-7abc-9def-0123456789ab"
+    assert _safe_session_id("ns:sub-id_1.2") == "ns:sub-id_1.2"
+    assert _safe_session_id("with space") is None
+    assert _safe_session_id("x" * 200) is None
+    assert _safe_session_id(None) is None
+    assert _safe_session_id("") is None
+
+
+def test_codex_resume_degrades_instead_of_injecting_host_session_id(env, add_task, tmp_path, monkeypatch):
+    from morphd import contract as mcontract
+    from morphd.runtimes import codex as codex_module
+
+    adapter = _adapter(env, "codex")
+    ref = add_task("codex-sid-guard", instruction="finish the task")
+    task = mcontract.TaskStore(env["settings"].tasks_root).get(ref)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    runtime_home = tmp_path / "cxhome"
+    runtime_home.mkdir()
+    monkeypatch.setattr(adapter, "_detect_resume", lambda: "exec-resume")
+    captured = []
+
+    def spy(exe, args):
+        captured.append([str(a) for a in [exe, *args]])
+        return ["cmd.exe", "/d", "/c", "echo", "stub"]
+
+    monkeypatch.setattr(codex_module.winproc, "command_line", spy)
+
+    evil = "--dangerously-bypass-approvals-and-sandbox"
+    adapter._invoke_turn(
+        task=task, run_dir=run_dir, workspace=workspace, runtime_home=runtime_home,
+        prompt="continue", session_id=evil, turn_index=1, timeout=30,
+    )
+    argv = captured[-1]
+    assert evil not in argv and not any("dangerously" in a for a in argv)
+    assert "resume" not in argv  # sanitized away -> no resume attempt at all
+
+    good = "0195e2a1-9f7d-7abc-9def-0123456789ab"
+    adapter._invoke_turn(
+        task=task, run_dir=run_dir, workspace=workspace, runtime_home=runtime_home,
+        prompt="continue", session_id=good, turn_index=2, timeout=30,
+    )
+    assert good in captured[-1] and "resume" in captured[-1]
+    assert not any("dangerously-bypass" in " ".join(c) for c in captured)
+
+
+def test_claudecode_resume_sanitizes_carried_session_id(env, add_task, tmp_path, monkeypatch):
+    from morphd.runtimes import claudecode as cc_module
+
+    adapter = _adapter(env, "claude-code")
+    ref = add_task("cc-sid-guard", instruction="finish the task")
+    task = contract.TaskStore(env["settings"].tasks_root).get(ref)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    captured = []
+
+    def spy(exe, args):
+        captured.append([str(a) for a in [exe, *args]])
+        return ["cmd.exe", "/d", "/c", "echo", "stub"]
+
+    monkeypatch.setattr(cc_module.winproc, "command_line", spy)
+    evil = "--permission-mode"
+    with pytest.raises(RuntimeError_):  # stubbed stream yields no result event; argv is what matters
+        adapter._invoke_turn(
+            task=task, run_dir=run_dir, workspace=ws, runtime_home=ws,
+            prompt="continue", session_id=f"{evil} bypassPermissions", turn_index=1, timeout=30,
+        )
+    argv = captured[-1]
+    # hostile sid collapses to "no session" -> fresh --session-id uuid, never --resume <evil>
+    assert "--resume" not in argv
+    assert "--session-id" in argv
+    idx = argv.index("--session-id")
+    assert " " not in argv[idx + 1] and not argv[idx + 1].startswith("-")

@@ -257,7 +257,16 @@ class ConsumerStore:
             raise StoreError(f"unknown record collection {collection!r}")
         root = self.home / collection
         records: list[dict] = []
-        for path in sorted(root.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+
+        def _mtime(path: Path) -> float:
+            # A concurrent delete_scope/retention sweep can unlink a record between
+            # glob() and the sort key — an unguarded .stat() used to crash every reader.
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        for path in sorted(root.glob("*.json"), key=_mtime, reverse=True):
             if collection == "snapshots" and path.parent != root:
                 continue
             payload = engine_store.read_json(path)

@@ -14,7 +14,9 @@ export const KNOWN_SETTINGS_KEYS = new Set([
   "auto_rollback",
   "trial_sessions",
   "undo_days",
-  "autopilot_ack",
+  // ADR-0010: autopilot_ack is deliberately NOT importable — a settings FILE must never
+  // satisfy the interactive re-confirmation gate for auto-apply. Drop it from the known
+  // keys so it is neither diffed nor merged; the user must acknowledge in-session.
   "budget",
   "cadence",
   "privacy",

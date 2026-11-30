@@ -39,7 +39,15 @@ class SnapshotManager:
         entries = []
         for rel, text in sorted(tree.items()):
             target = self.hosts.target_for(kind, rel, project_root=project_root)
-            data = text.encode("utf-8")
+            # Back up the ORIGINAL BYTES, never the re-encoded tree string: read_harness_tree
+            # decodes with universal newlines + errors="replace", so encoding the decoded text
+            # would silently convert CRLF to LF and destroy non-UTF-8 files (e.g. GBK),
+            # making revert lossy. The text-based ``sha256`` below stays the drift-detection
+            # hash (callers compare decoded current content against it).
+            try:
+                data = target.read_bytes()
+            except OSError:
+                data = text.encode("utf-8")
             backup = backup_root / "files" / rel
             engine_store.atomic_write_bytes(backup, data)
             entries.append(
@@ -105,9 +113,18 @@ class SnapshotManager:
             raise ConsumerError("NOT_FOUND", "快照不存在或已过期。", "刷新历史页。")
         return manifest
 
-    def restore(self, manifest: dict, *, expected_hashes: dict[str, str] | None = None) -> list[str]:
+    def restore(
+        self,
+        manifest: dict,
+        *,
+        expected_hashes: dict[str, str] | None = None,
+        take_lock: bool = True,
+    ) -> list[str]:
         # C.4.4: restore shares the apply critical-section lock so a concurrent
-        # apply/revert cannot interleave with snapshot restoration.
+        # apply/revert cannot interleave with snapshot restoration. Callers that already
+        # hold the "harness-apply" lock (it is a non-reentrant file lock) pass take_lock=False.
+        if not take_lock:
+            return self._restore_locked(manifest, expected_hashes=expected_hashes)
         with self.store.lock("harness-apply"):
             return self._restore_locked(manifest, expected_hashes=expected_hashes)
 

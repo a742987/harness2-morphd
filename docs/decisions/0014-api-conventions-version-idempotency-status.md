@@ -30,8 +30,10 @@ These conventions are binding (and C.4.3 is amended by contract revision 2 to sa
 3. **Status extensions.** The stable set is extended with `423` (`VAULT_LOCKED` — vault is
    passphrase-locked; unlock required) and `502` (`PROVIDER_UNAVAILABLE` — upstream provider
    down after backoff). Both map from stable codes in `ERROR_STATUS`.
-4. **Reserved code.** `EGRESS_BLOCKED` (403) stays declared but is only raised by the
-   enterprise container/egress enforcement path; consumer paths never emit it.
+4. **Shared code.** `EGRESS_BLOCKED` (403) is raised by the enterprise container/egress
+   enforcement path AND by the consumer `privacy.local_only` switch when no local model is
+   available (`ProvidersManager._clients_for`, pinned by `tests/test_prd06_byok.py`) — it is
+   not a reserved-only code.
 
 ## Consequences
 

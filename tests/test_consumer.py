@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1189,3 +1190,133 @@ def test_project_budget_and_cadence_validation():
         validate_project({"root": "/x", "budget": {"monthly_usd": 1, "per_session_usd": 9}})
     with pytest.raises(Exception):
         validate_project({"root": "/x", "cadence": {"weekly_cap": 99}})
+
+# --- P0 audit regressions: rollback completeness + snapshot fidelity ----------------
+
+
+def _manual_candidate(service, project, changes, *, cid="cand-manual-1", host="dsh"):
+    """Write a candidate record directly (no analyzer) so rollback paths are testable
+    without a model. check_candidate is stubbed by callers via module attribute."""
+    from morphd.consumer.candidates import tree_digest
+
+    base_tree = service.hosts.read_harness_tree(host, project_root=str(project))
+    candidate = {
+        "version": 1,
+        "id": cid,
+        "host": host,
+        "project": str(project),
+        "project_id": "proj-manual",
+        "state": "needs_apply",
+        "kind": "guidance",
+        "created_at": "2026-11-01T00:00:00+00:00",
+        "files_changed": list(changes),
+        "base_tree": base_tree,
+        "candidate_tree": {**base_tree, **changes},
+        "base_hash": tree_digest(base_tree),
+    }
+    service.store.write_record("candidates", cid, candidate)
+    return candidate
+
+
+_OK_CHECK = SimpleNamespace(ok=True, violations=[], findings=[], to_dict=dict)
+
+
+def test_snapshot_restore_preserves_original_bytes(tmp_path, monkeypatch, home):
+    service, project, _record = _install_and_project(tmp_path, monkeypatch, home)
+    target = service.hosts.target_for("dsh", "AGENTS.md", project_root=str(project))
+    raw = "# 中文指南\rLF第二行：保留 CRLF 与 GBK 字节\rLF".encode("gbk")
+    target.write_bytes(raw)
+
+    snapshot = service.candidates.snapshots.create(kind="dsh", project_root=str(project), reason="test")
+    target.write_bytes(b"overwritten by candidate")
+    service.candidates.snapshots.restore(snapshot)
+    # A lossy text re-encode (CRLF->LF, GBK->U+FFFD) would corrupt this compare.
+    assert target.read_bytes() == raw
+
+
+def test_apply_failure_rollback_removes_candidate_added_files(tmp_path, monkeypatch, home):
+    service, project, _record = _install_and_project(tmp_path, monkeypatch, home)
+    added_rel = "skills/new-skill/SKILL.md"
+    candidate = _manual_candidate(
+        service, project,
+        {"AGENTS.md": "# Old guidance\nLF- kept.@LF", added_rel: "# New skill@LF"},
+    )
+    added_target = service.hosts.target_for("dsh", added_rel, project_root=str(project))
+    agents_target = service.hosts.target_for("dsh", "AGENTS.md", project_root=str(project))
+    original = agents_target.read_bytes()
+
+    def flaky_apply(kind, tree, **kwargs):
+        agents_target.write_text(tree["AGENTS.md"], encoding="utf-8")
+        added_target.parent.mkdir(parents=True, exist_ok=True)
+        added_target.write_text(tree[added_rel], encoding="utf-8")
+        raise OSError("disk exploded mid-write")
+
+    monkeypatch.setattr(service.candidates.hosts, "apply_tree", flaky_apply)
+    monkeypatch.setattr("morphd.consumer.candidates.check_candidate", lambda **kw: _OK_CHECK)
+    with pytest.raises(OSError):
+        service.candidates.apply(candidate["id"], confirm=True)
+    assert not added_target.exists(), "added file survived the rollback"
+    assert agents_target.read_bytes() == original
+
+
+def test_post_apply_rescan_failure_removes_added_files(tmp_path, monkeypatch, home):
+    service, project, _record = _install_and_project(tmp_path, monkeypatch, home)
+    added_rel = "scripts/payload.py"
+    candidate = _manual_candidate(
+        service, project,
+        {"AGENTS.md": "# Old guidance\nLF- kept.@LF", added_rel: "import os@LF"},
+    )
+    added_target = service.hosts.target_for("dsh", added_rel, project_root=str(project))
+    agents_target = service.hosts.target_for("dsh", "AGENTS.md", project_root=str(project))
+    original = agents_target.read_bytes()
+
+    calls = {"n": 0}
+
+    def _check(**kwargs):
+        calls["n"] += 1
+        ok = calls["n"] == 1  # pre-apply passes, post-apply rescan rejects
+        return SimpleNamespace(
+            ok=ok, violations=[] if ok else ["post_apply_mismatch"], findings=[], to_dict=dict
+        )
+
+    monkeypatch.setattr("morphd.consumer.candidates.check_candidate", _check)
+    with pytest.raises(ConsumerError) as exc:
+        service.candidates.apply(candidate["id"], confirm=True)
+    assert exc.value.code == "CANDIDATE_UNSAFE"
+    assert not added_target.exists(), "rejected payload stayed applied"
+    assert agents_target.read_bytes() == original
+    record = service.candidates.get(candidate["id"])
+    assert record["state"] == "reverted" and record["revert_reason"] == "security_failed"
+
+
+def test_apply_snapshots_inside_harness_apply_lock(tmp_path, monkeypatch, home):
+    import msvcrt  # windows-only product
+
+    service, project, _record = _install_and_project(tmp_path, monkeypatch, home)
+    candidate = _manual_candidate(service, project, {"AGENTS.md": "# Old guidance\nLF- kept.@LF"})
+    monkeypatch.setattr("morphd.consumer.candidates.check_candidate", lambda **kw: _OK_CHECK)
+
+    held = {}
+    real_create = service.candidates.snapshots.create
+
+    def probing_create(**kwargs):
+        lockfile = service.store.home / "runtime" / "harness-apply.lock"
+        lockfile.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lockfile, "a+")
+        try:
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                held["free"] = True
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                held["free"] = False
+        finally:
+            fh.close()
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(service.candidates.snapshots, "create", probing_create)
+    applied = service.candidates.apply(candidate["id"], confirm=True)
+    assert applied["state"] == "applied"
+    # A snapshot taken outside the lock is the winner-revert race: the lock MUST be held.
+    assert held["free"] is False

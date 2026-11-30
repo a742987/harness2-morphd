@@ -392,6 +392,10 @@ def promote(
             "controlled-variable hash changed since the evaluation (model/runtime/permissions); "
             "re-run the evaluation"
         )
+    try:
+        evaluation.verify_report_evidence(eval_report)
+    except evaluation.EvaluationError as exc:
+        raise PromotionError(f"evaluation report is not bound to run evidence: {exc}") from exc
     gate = evaluation.check_gate(eval_report, phase=phase, min_tasks=min_tasks)
     if not gate["passed"]:
         raise PromotionError("promotion gate failed: " + "; ".join(gate["failures"]))

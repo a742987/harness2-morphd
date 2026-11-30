@@ -190,6 +190,20 @@ def _user_turns(events: list[dict]) -> list[contract.UserTurn]:
     return turns
 
 
+def _redacted_turns(turns: list[contract.UserTurn]) -> tuple[list[contract.UserTurn], list[str]]:
+    """PRD §8.5 on the engine path: transcript text is persisted into contract.json and
+    replayed verbatim to every runtime, so credential/PII shapes must be redacted at
+    import time — the workspace copy is already sanitized via ``sanitize_tree``; the
+    turns are the second half of that promise."""
+    out: list[contract.UserTurn] = []
+    labels: set[str] = set()
+    for turn in turns:
+        text, found = sanitize.redact_text(turn.text)
+        labels.update(found)
+        out.append(contract.UserTurn(text=text, corrective=turn.corrective))
+    return out, sorted(labels)
+
+
 def _tool_error_loops(events: list[dict]) -> int:
     calls: dict[str, str] = {}
     loops = 0
@@ -375,20 +389,21 @@ def import_sessions(
             task_ref = "dsh-" + store.safe_slug(finding.session_id, max_len=90)
             if task_ref in task_store.all() or task_ref in result.imported:
                 task_ref = f"{task_ref}-{store.sha256_text(finding.session_id)[:6]}"
-            instruction = finding.turns[0].text
+            turns, redaction_labels = _redacted_turns(finding.turns)
             contract_obj = contract.TaskContract.new(
                 task_ref=task_ref,
-                instruction=instruction,
+                instruction=turns[0].text if turns else "",
                 workspace_sha256=digest,
                 domain=criteria_domain or domain,
                 checks=criteria_checks,
-                user_turns=finding.turns,
+                user_turns=turns,
                 expected_deliverables=expected_deliverables or criteria_deliverables,
                 source_runtime="dsh",
                 provenance={
                     "source": "dsh-session",
                     **finding.evidence(),
                     "sanitize": report.to_dict(),
+                    "redaction": redaction_labels,
                 },
             )
             try:

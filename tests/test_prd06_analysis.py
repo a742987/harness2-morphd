@@ -578,8 +578,10 @@ def test_apply_passes_base_preimage_hashes_and_restore_takes_the_lock(
     assert seen["expected_hashes"] == {
         rel: engine_store_mod.sha256_text(base_tree.get(rel) or "") for rel in changed
     }
-    assert seen["lock_name"] == "harness-apply"
-    assert "harness-apply" in locks  # apply_tree took the shared lock
+    # candidates.apply now holds the "harness-apply" lock across snapshot AND write
+    # (the winner-revert race), so apply_tree is told to skip re-acquiring it.
+    assert seen["lock_name"] is None
+    assert "harness-apply" in locks  # the shared lock was taken (by apply's critical section)
 
     locks.clear()
     manager.revert(cid, confirm=True)

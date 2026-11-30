@@ -63,7 +63,12 @@ function statusTone(status: string): "ok" | "warn" | "idle" | "bad" {
 }
 
 function dayKey(date: Date): string {
-  return date.toISOString().slice(0, 10);
+  // Local calendar day, matching the local weekday labels rendered under the chart;
+  // UTC bucketing shifted late-evening sessions into the previous day for non-UTC users.
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
 function barClass(value: number, max: number): string {

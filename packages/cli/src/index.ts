@@ -200,11 +200,14 @@ function homeArgs(args: string[]): { home: string | null; rest: string[] } {
   let home: string | null = process.env.MORPHD_HOME?.trim() || null;
   const rest: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
-    if (args[index] === "--home" && args[index + 1]) {
+    if (args[index] === "--home" && args[index + 1] && !args[index + 1].startsWith("-")) {
+      // Mirror the Electron homeDir() guard: a following FLAG must not be swallowed as
+      // the --home value (`--home --json` would otherwise pass "--json" as a path).
       home = args[index + 1];
       index += 1;
     } else if (args[index].startsWith("--home=")) {
-      home = args[index].slice("--home=".length);
+      const value = args[index].slice("--home=".length);
+      if (value && !value.startsWith("-")) home = value;
     } else {
       rest.push(args[index]);
     }

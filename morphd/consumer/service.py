@@ -762,7 +762,18 @@ class ConsumerService:
 
     def _drain_spool(self) -> None:
         spool = self.store.home / "spool"
-        for path in sorted(spool.glob("*.json")):
+        # *.failed files are retried every service start (a transient ingest failure must
+        # not strand the raw payload forever), and anything older than the retention
+        # window is dropped outright — spool holds UNREDACTED session content.
+        candidates = sorted(spool.glob("*.json")) + sorted(spool.glob("*.failed"))
+        for path in candidates:
+            try:
+                if time.time() - path.stat().st_mtime > 30 * 86400:
+                    path.unlink()
+                    self.store.append_log("spool_expired", path=str(path))
+                    continue
+            except OSError:
+                continue
             payload = engine_store.read_json(path)
             if not isinstance(payload, dict):
                 try:
@@ -785,10 +796,11 @@ class ConsumerService:
                 self.store.append_log("spool_processed", path=str(path))
             except Exception as exc:
                 self.store.append_log("spool_failed", path=str(path), error=str(exc))
-                try:
-                    path.rename(path.with_suffix(".failed"))
-                except OSError:
-                    pass
+                if path.suffix != ".failed":
+                    try:
+                        path.rename(path.with_suffix(".failed"))
+                    except OSError:
+                        pass
 
 
 def _live_host_keys(home: Path) -> set[str]:
@@ -851,6 +863,9 @@ def _latest_session_file(
 
 def _pick_folder_native() -> str | None:
     script = (
+        # Without this, Windows PowerShell writes redirected stdout in the OEM codepage
+        # (cp936 on zh-CN) and decoding it as UTF-8 returns mojibake for CJK paths.
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
         "Add-Type -AssemblyName System.Windows.Forms;"
         "$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
         "if($d.ShowDialog() -eq 'OK'){Write-Output $d.SelectedPath}"

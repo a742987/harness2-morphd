@@ -11,6 +11,7 @@ from .. import _upstream, budget, config, pricing, sanitize, store, winproc
 from ..contract import TaskContract, TaskStore
 from ..runtimes.base import BaseAdapter, PreparedRun, TurnResult
 from .base import RuntimeError_
+from .base import safe_session_id as _safe_session_id
 
 CX = _upstream.substrate("codex")
 CODEX_VERSION = "0.144.6"
@@ -247,6 +248,7 @@ class CodexAdapter(BaseAdapter):
         stream_path = events_dir / f"codex-turn-{turn_index + 1}-stream.jsonl"
         stderr_path = events_dir / f"codex-turn-{turn_index + 1}-stderr.log"
         style = self._detect_resume()
+        session_id = _safe_session_id(session_id)
         continuing = bool(session_id and style)
         ephemeral = not style
         prompt_arg = prompt if not prompt.startswith("-") else " " + prompt
@@ -307,14 +309,8 @@ class CodexAdapter(BaseAdapter):
         argv = winproc.command_line(argv[0], argv[1:])
         try:
             with open(stream_path, "wb") as out, open(stderr_path, "wb") as err:
-                proc = subprocess.run(
-                    argv,
-                    cwd=workspace,
-                    env=env,
-                    stdout=out,
-                    stderr=err,
-                    timeout=timeout,
-                    check=False,
+                proc = winproc.run_argv(
+                    argv, cwd=workspace, env=env, stdout=out, stderr=err, timeout=timeout
                 )
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
@@ -324,7 +320,9 @@ class CodexAdapter(BaseAdapter):
         sid = session_id
         if not sid:
             for event in events:
-                sid = _find_key(event, ("thread_id", "session_id", "conversation_id", "threadId"))
+                sid = _safe_session_id(
+                    _find_key(event, ("thread_id", "session_id", "conversation_id", "threadId"))
+                )
                 if sid:
                     break
         usage = _usage(events)

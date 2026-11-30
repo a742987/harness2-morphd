@@ -16,6 +16,21 @@ REPO = Path(__file__).resolve().parent.parent
 FAKES = Path(__file__).resolve().parent / "fakes"
 
 
+@pytest.fixture(autouse=True)
+def _no_real_registry(monkeypatch):
+    """CLAUDE.md safety rule: tests must stub winreg, never read the real registry.
+
+    ``HostManager(registry=None)`` falls back to the module-level ``winreg`` in
+    hosts.py (line ~339), which on a dev workstation enumerates real HKCU uninstall
+    keys and could ``--version``-probe the user's real dsh/claude/codex/Codex++ binaries.
+    Neutralize that fallback for EVERY test; tests needing registry metadata inject
+    ``FakeWinreg`` explicitly via the ``registry=`` parameter.
+    """
+    from morphd.consumer import hosts as hosts_module
+
+    monkeypatch.setattr(hosts_module, "winreg", None, raising=False)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -29,6 +44,13 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("MORPHD_TASKS", str(tasks_root))
     monkeypatch.setenv("MORPHD_PRICING", str(price_path))
     monkeypatch.setenv("MORPHD_CONTAINER_REQUIRED", "0")
+    # Isolate each host's own config dir to a temp path (CLAUDE.md "isolated temp ...
+    # DSH_HOME, CLAUDE_CONFIG_DIR, CODEX_HOME"). Without this, fakes/imports could touch
+    # the real ~/.dsh, ~/.claude, ~/.codex on a dev workstation.
+    for _var in ("DSH_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        _dir = tmp_path / _var.lower()
+        _dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv(_var, str(_dir))
     monkeypatch.setenv("PYTHONUTF8", "1")
     monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-" + "test-secret-value")
@@ -42,10 +64,18 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("MORPHD_DSH_DUMP_CHECK", "1")
     monkeypatch.setenv("MORPHD_CLAUDE_MODEL", "fake-model")
     monkeypatch.setenv("MORPHD_CODEX_MODEL", "fake-model")
-    monkeypatch.delenv("FAKE_DSH_REQUIRE_MARKER", raising=False)
-    monkeypatch.delenv("FAKE_APPROVALS", raising=False)
-    monkeypatch.delenv("FAKE_TOOL_LOOP", raising=False)
-    monkeypatch.delenv("FAKE_CLAUDE_UNKNOWN", raising=False)
+    # Clear EVERY fake behavior toggle so a leaked value from the developer's shell (or a
+    # prior manual run) cannot silently change replay semantics. Tests opt toggles back in.
+    for _fake_toggle in (
+        "FAKE_DSH_REQUIRE_MARKER",
+        "FAKE_APPROVALS",
+        "FAKE_TOOL_LOOP",
+        "FAKE_CLAUDE_UNKNOWN",
+        "FAKE_DSH_SECRET",
+        "FAKE_DSH_UNKNOWN",
+        "FAKE_REQUIRE_MARKER",
+    ):
+        monkeypatch.delenv(_fake_toggle, raising=False)
     settings = Settings.from_env()
     return {
         "settings": settings,

@@ -9,6 +9,7 @@ here.
 
 from __future__ import annotations
 
+import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -28,6 +29,27 @@ from .. import (
     store,
 )
 from ..contract import TaskContract, TaskStore
+
+_SAFE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+
+
+def safe_session_id(value) -> str | None:
+    """Validate a session id BEFORE it ever reaches an argv slot.
+
+    Session ids are attacker-influenced on every runtime: they come from host JSON
+    stream events (codex ``thread_id``, claude ``session_id``) or from host-controlled
+    session directories/files (dsh). Unlike turn prompts — which every adapter already
+    guards against flag smuggling — an id placed in a positional or flag-value slot
+    could smuggle new flags into the host invocation (e.g. re-enabling Codex's banned
+    ``--dangerously-bypass-approvals-and-sandbox``). Anything that is not a conservative
+    id shape is treated as absent: the turn starts a fresh session instead of resuming.
+    """
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not _SAFE_SESSION_ID_RE.fullmatch(candidate):
+        return None
+    return candidate
 
 
 class RuntimeError_(RuntimeError):

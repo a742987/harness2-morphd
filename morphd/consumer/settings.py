@@ -371,15 +371,21 @@ def parse_role(ref: str | None) -> tuple[str, str] | None:
 class SettingsManager:
     def __init__(self, store: ConsumerStore):
         self.store = store
+        self._invalid_logged = False
 
     def load(self) -> dict:
         raw = self.store.read_json(self.store.config_path, default={})
         merged = deep_merge(DEFAULT_SETTINGS, raw if isinstance(raw, dict) else {})
         try:
             return validate_settings(merged)
-        except SettingsError:
+        except SettingsError as exc:
             # Never make the UI unusable because one stored field is bad; the diagnostics page
-            # shows the raw value and the user can reset it.
+            # shows the raw value and the user can reset it. This DOES reset tightened budget
+            # caps to defaults (fail-open), so it MUST be logged, not silent.
+            # load() runs on every status poll — log once per instance, not every read.
+            if not self._invalid_logged:
+                self._invalid_logged = True
+                self.store.append_log("settings_invalid", error=str(exc)[:200])
             return deep_merge(DEFAULT_SETTINGS, {})
 
     def save(self, payload: dict) -> dict:
@@ -492,10 +498,15 @@ def effective_settings(settings: dict, project: dict | None) -> dict:
     value = (project.get("budget") or {}).get("alert_ratio")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         merged["budget"]["alert_ratio"] = float(value)
-    for key in ("weekly_cap", "quiet_hours", "digest", "focus_mode"):
+    for key in ("quiet_hours", "digest", "focus_mode"):
         value = (project.get("cadence") or {}).get(key)
         if value is not None:
             merged["cadence"][key] = value
+    # ADR-0009: a project cadence override can only TIGHTEN the global weekly cap, never
+    # raise it — otherwise one project could exhaust the whole week for the others.
+    value = (project.get("cadence") or {}).get("weekly_cap")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        merged["cadence"]["weekly_cap"] = min(int(value), int(merged["cadence"]["weekly_cap"]))
     return merged
 
 

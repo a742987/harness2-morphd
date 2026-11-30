@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import csv
 import io
@@ -1548,12 +1549,21 @@ class HostManager:
                 f"{rel} 解析后越过允许的 harness 目录（符号链接或路径穿越）。",
                 "移除符号链接后重试。",
             ) from exc
-        junction = getattr(target, "is_junction", lambda: False)
-        if (
-            target.is_symlink()
-            or junction()
-            or any(parent.is_symlink() for parent in target.parents if parent != target)
-        ):
+        # Every component of the path must be reparse-free. Path.is_symlink() returns
+        # False for NTFS JUNCTIONS (that is precisely why is_junction exists), so probing
+        # only the target let a junction planted at an ANCESTOR (e.g. <project>/scripts)
+        # escape the declared surface — resolve() passes containment because both sides
+        # resolve through the same junction.
+        def _is_reparse(path: Path) -> bool:
+            try:
+                if path.is_symlink():
+                    return True
+                junction = getattr(path, "is_junction", None)
+                return bool(junction()) if junction is not None else False
+            except OSError:
+                return False
+
+        if any(_is_reparse(part) for part in (target, *target.parents)):
             raise ConsumerError("CANDIDATE_UNSAFE", f"{rel} 是符号链接/联接点或被其目录包含。", "移除符号链接或联接点后重试。")
         return target
 
@@ -1564,7 +1574,7 @@ class HostManager:
         *,
         project_root: str | None = None,
         expected_hashes: dict[str, str] | None = None,
-        lock_name: str = "harness-apply",
+        lock_name: str | None = "harness-apply",
     ) -> list[str]:
         """Write only the supplied files; callers pass the changed/added set, never a
         snapshot of the whole harness (which could include settings or hooks).
@@ -1575,7 +1585,10 @@ class HostManager:
         APPLY_CONFLICT comparison alone cannot close.
         """
         written: list[str] = []
-        with self.store.lock(lock_name):
+        # ``lock_name=None`` means the caller already holds the critical section (the
+        # lock is a non-reentrant file lock, so acquiring it twice in one thread deadlocks).
+        critical = self.store.lock(lock_name) if lock_name else contextlib.nullcontext()
+        with critical:
             for rel, text in tree.items():
                 target = self.target_for(kind, rel, project_root=project_root)
                 expected = str((expected_hashes or {}).get(rel) or "")

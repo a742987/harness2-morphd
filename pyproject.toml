@@ -45,8 +45,12 @@ morphd = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
-markers = ["network: requires a real runtime CLI"]
+# Real-runtime tests carry `@pytest.mark.network` and must be opt-in (CLAUDE.md safety
+# rule). The documented "run only with approval" gate was not enforced: nothing deselected
+# them by default. Deselect `network` here so `pytest -q` never launches a real host; opt
+# back in with `pytest -m network`.
+addopts = '-q -m "not network"'
+markers = ["network: requires a real runtime CLI (opt-in; skipped by default)"]
 
 [tool.ruff]
 target-version = "py312"

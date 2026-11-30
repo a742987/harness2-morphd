@@ -209,7 +209,13 @@ export function Advanced() {
         </div>
         <div className="row mt-16">
           <Badge variant="outline">{l("本地 API v1", "Local API v1")}</Badge>
-          <Badge variant="outline">{l("数据目录 0700", "Data dir 0700")}</Badge>
+          {/* Server-reported reality (icacls/POSIX check), never an unconditional claim:
+              0700 does not exist on Windows, and a healthy system can still fail the check. */}
+          <Badge variant={app.diagnostics?.permissions_ok ? "accent" : "outline"}>
+            {app.diagnostics?.permissions_ok
+              ? l("数据目录权限已收紧", "Data directory permissions enforced")
+              : l("数据目录权限未确认", "Data directory permissions unverified")}
+          </Badge>
           <Badge variant="outline">{l("无遥测默认", "Telemetry off by default")}</Badge>
         </div>
       </Section>

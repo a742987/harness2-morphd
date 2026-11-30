@@ -55,7 +55,7 @@ def test_primary_worker_picks_up_jobs_enqueued_by_non_primary_process(home, tmp_
     workers.mkdir(parents=True, exist_ok=True)
     for pid in (111, 222):
         (workers / f"{pid}.json").write_text(json.dumps({"version": 1, "pid": pid}), encoding="utf-8")
-    monkeypatch.setattr(winproc, "pid_alive", lambda pid: int(pid or 0) in (111, 222))
+    monkeypatch.setattr(winproc, "pid_alive", lambda pid, **kw: int(pid or 0) in (111, 222))
 
     def fake_run(job, session, **kwargs):
         return {"state": "noop", "reason": "no_signal", "cost_usd": 0.0}

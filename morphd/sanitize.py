@@ -98,6 +98,31 @@ def _looks_binary(data: bytes) -> bool:
     return b"\x00" in data[:8192]
 
 
+def _decode_text(data: bytes) -> tuple[str, str] | tuple[None, None]:
+    """Decode text-like bytes for redaction/scan. UTF-16 files (PowerShell 5.1's default
+    Out-File/`>` encoding) contain NUL bytes and would otherwise be classified binary and
+    copied VERBATIM past every redaction rule. Returns (text, encoding) or (None, None)."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            return data.decode("utf-16"), "utf-16"
+        except UnicodeDecodeError:
+            return None, None
+    if _looks_binary(data):
+        return None, None
+    try:
+        return data.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace"), "utf-8"
+
+
+def _redact_bytes(data: bytes) -> tuple[bytes, list[str]]:
+    text, encoding = _decode_text(data)
+    if text is None:
+        return data, []
+    redacted, kinds = redact_text(text)
+    return (redacted.encode(encoding) if kinds else data), kinds
+
+
 def sanitize_tree(
     src: Path,
     dest: Path,
@@ -153,15 +178,7 @@ def sanitize_tree(
             if total + st.st_size > max_total_bytes:
                 raise ValueError(f"workspace exceeds {max_total_bytes} bytes")
             data = source.read_bytes()
-            kinds: list[str] = []
-            if not _looks_binary(data):
-                try:
-                    text = data.decode("utf-8")
-                except UnicodeDecodeError:
-                    text = data.decode("utf-8", errors="replace")
-                redacted, kinds = redact_text(text)
-                if kinds:
-                    data = redacted.encode("utf-8")
+            data, kinds = _redact_bytes(data)
             target = dest / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             store.atomic_write_bytes(target, data)
@@ -244,11 +261,10 @@ def scan_paths(paths: list[Path], *, max_file_size: int = TEXT_LIMIT) -> list[Se
                 data = path.read_bytes()
             except OSError:
                 continue
-            if _looks_binary(data):
+            text, _encoding = _decode_text(data)
+            if text is None:
                 continue
-            findings.extend(
-                scan_text(data.decode("utf-8", errors="replace"), path=str(path))
-            )
+            findings.extend(scan_text(text, path=str(path)))
     return findings
 
 

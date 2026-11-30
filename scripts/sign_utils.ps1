@@ -67,7 +67,9 @@ function Write-SigningStatus {
     $unsigned = @($records | Where-Object { -not $_.signed })
     $status = [ordered]@{
         schema = 1
-        signed = [bool]($certificateConfigured -and ($unsigned.Count -eq 0))
+        # signed:true must never be vacuously true: with zero verified records the AND
+        # above would pass without having checked a single artifact.
+        signed = [bool]($certificateConfigured -and ($records.Count -gt 0) -and ($unsigned.Count -eq 0))
         certificate_configured = $certificateConfigured
         timestamp_url = "http://timestamp.digicert.com"
         artifacts = $records
@@ -118,12 +120,22 @@ function Invoke-AuthenticodeSign {
     $arguments = @(
         "sign",
         "/fd", "SHA256",
-        "/f", $certificate,
         "/tr", $TimestampUrl,
         "/td", "SHA256",
         "/d", $Description
     )
-    if ($CertificatePassword) { $arguments += @("/p", $CertificatePassword) }
+    # Prefer a certificate already installed in the machine/user store (MORPHD_SIGN_THUMBPRINT,
+    # /sha1): a PFX password passed via /p is visible in the process command line to any local
+    # process on the build host. The /f+/p path stays as a documented fallback.
+    if ($env:MORPHD_SIGN_THUMBPRINT) {
+        $arguments += @("/sha1", $env:MORPHD_SIGN_THUMBPRINT)
+    } else {
+        $arguments += @("/f", $certificate)
+        if ($CertificatePassword) {
+            Write-Warning "Passing the PFX password on the signtool command line exposes it to local processes; set MORPHD_SIGN_THUMBPRINT with a store-installed certificate instead."
+            $arguments += @("/p", $CertificatePassword)
+        }
+    }
     $arguments += $Path
 
     & $signtool @arguments

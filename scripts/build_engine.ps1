@@ -34,6 +34,11 @@ foreach ($path in @($webui, $schemas, $baseHarnesses, $templates, $pricing, $ven
     }
 }
 
+# PyInstaller --add-data copies the vendor tree verbatim: __pycache__ left behind by
+# local pytest runs would ship inside the signed engine. Prune it before packaging.
+Get-ChildItem -LiteralPath (Join-Path $root "vendor\harness2-src") -Recurse -Directory -Filter "__pycache__" |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+
 New-Item -ItemType Directory -Force -Path (Join-Path $root $OutDir) | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $root "build\pyinstaller") | Out-Null
 

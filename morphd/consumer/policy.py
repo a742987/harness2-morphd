@@ -7,6 +7,7 @@ permission/sandbox/hooks/settings/MCP surfaces, regardless of trust level or app
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
@@ -72,6 +73,15 @@ RISK_TERMS = re.compile(
     r"mcp\.json|cordis\.patch\.yml|permission[-_ ]?mode|dangerously[-_]bypass)"
 )
 CREDENTIAL_DIRS = {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".password-store"}
+
+_INVISIBLE = re.compile(r"[\s\x00-\x1f\u200b-\u200f\u2060\ufeff]+")
+
+
+def _defanged(text: str) -> str:
+    """NFKC-fold plus invisible/whitespace stripping. The LLM reading an instruction file
+    still obeys 'settings .json', 'set\\x00tings.json' or fullwidth 'ｓｅｔｔｉｎｇｓ．json', so the
+    risk-term scan must see the collapsed shape too — never the raw bytes alone."""
+    return _INVISIBLE.sub("", unicodedata.normalize("NFKC", text or ""))
 _CREDENTIAL_TOKEN = re.compile(r"[^\s\"'`<>()\[\]{},;]+")
 ALWAYS_ON_LIMIT = {"dsh": 65_536, "codex": 32_768, "claude-code": 32_768}
 
@@ -200,12 +210,21 @@ def check_candidate(
             limit = ALWAYS_ON_LIMIT.get(runtime, 32_768)
             if len(after.encode("utf-8")) > limit:
                 result.violations.append(f"{rel}: exceeds the {limit}-byte always-on limit")
-        if RISK_TERMS.search(after) and not RISK_TERMS.search(before or ""):
+        # Defanged variants count too: the host LLM still obeys 'settings .json' or
+        # fullwidth 'ｓｅｔｔｉｎｇｓ．json', so matching only raw bytes is a bypass. The delta
+        # semantics stay: no violation when the BASE already carried the reference.
+        after_defanged = _defanged(after)
+        before_defanged = _defanged(before or "")
+        if (RISK_TERMS.search(after) or RISK_TERMS.search(after_defanged)) and not (
+            RISK_TERMS.search(before or "") or RISK_TERMS.search(before_defanged)
+        ):
             result.violations.append(
                 f"{rel}: references a controlled permission/config surface; rejected"
             )
-        credential = _credential_reference(after)
-        if credential and not _credential_reference(before or ""):
+        credential = _credential_reference(after) or _credential_reference(after_defanged)
+        if credential and not (
+            _credential_reference(before or "") or _credential_reference(before_defanged)
+        ):
             result.violations.append(
                 f"{rel}: references credential material ({credential}); candidates may not read "
                 "credentials, .env files or private keys"

@@ -169,7 +169,11 @@ class Pricing:
 
 
 def _rates(src: dict, where: str) -> Rates:
-    def val(name: str, default: float = 0.0) -> float:
+    def val(name: str, default: float = 0.0, required: bool = False) -> float:
+        if required and name not in src:
+            # A missing core rate must BLOCK, never silently read as $0 (that would make
+            # the USD half of the budget gate inert while calls still run and spend).
+            raise PricingError(f"{where}.{name} is required (a missing rate is not treated as free)")
         raw = src.get(name, default)
         try:
             out = float(raw)
@@ -180,10 +184,10 @@ def _rates(src: dict, where: str) -> Rates:
         return out
 
     return Rates(
-        input_per_million=val("input_per_million"),
+        input_per_million=val("input_per_million", required=True),
         cached_input_per_million=val("cached_input_per_million"),
         cache_write_per_million=val("cache_write_per_million"),
-        output_per_million=val("output_per_million"),
+        output_per_million=val("output_per_million", required=True),
         reasoning_per_million=val("reasoning_per_million"),
         per_call_usd=val("per_call_usd"),
     )

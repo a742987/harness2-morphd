@@ -114,6 +114,39 @@ def scan_python(rel: str, source: str) -> list[str]:
             for item in DANGEROUS_IMPORTS
         ) or root in {"aiohttp", "ctypes", "ftplib", "http", "httpx", "paramiko", "pty", "requests", "socket", "subprocess", "telnetlib", "urllib", "websockets"}
 
+    # Resolve local names to canonical dotted paths: `import os as o` + `o.system(...)`
+    # (or `import subprocess as sp; sp.run(...)`) is the same execution surface as the
+    # literal module name. Without this, renaming the receiver defeats every dotted check.
+    alias_map: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                alias_map[alias.asname or alias.name.split(".")[0]] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            for alias in node.names:
+                alias_map[alias.asname or alias.name] = f"{module}.{alias.name}" if module else alias.name
+
+    def canonical(name: str) -> str:
+        if not name:
+            return name
+        parts = name.split(".")
+        root = alias_map.get(parts[0], parts[0])
+        return ".".join([root, *parts[1:]])
+
+    def expr_name(target: ast.AST) -> str:
+        if isinstance(target, ast.Name):
+            return target.id
+        parts: list[str] = []
+        current = target
+        while isinstance(current, ast.Attribute):
+            parts.append(current.attr)
+            current = current.value
+        if isinstance(current, ast.Name):
+            parts.append(current.id)
+            return ".".join(reversed(parts))
+        return ""
+
     violations: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -144,7 +177,31 @@ def scan_python(rel: str, source: str) -> list[str]:
                     violations.append(f"{rel}:{node.lineno} imports dynamic execution {alias.name}")
         elif isinstance(node, ast.Call):
             path_line = f"{rel}:{getattr(node, 'lineno', 0)}"
-            call = _call_name(node)
+            call = canonical(_call_name(node))
+            # Dynamic dispatch: getattr(<module>, "system"), __import__("subprocess"),
+            # importlib.import_module("socket") — attribute/literal resolution defeats
+            # the dotted-name checks above, so resolve the target before deciding.
+            leaf = call.rsplit(".", 1)[-1]
+            if leaf in {"getattr", "__import__", "import_module"} and node.args:
+                name_arg = node.args[1] if leaf == "getattr" and len(node.args) > 1 else node.args[0]
+                attr = name_arg.value if isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str) else ""
+                if attr:
+                    if leaf == "getattr" and node.args:
+                        base = canonical(expr_name(node.args[0]))
+                        probe = f"{base}.{attr}" if base else attr
+                    else:
+                        probe = attr
+                    if (
+                        probe in DANGEROUS_CALLS
+                        or dangerous_module(probe.split(".")[0])
+                        or dangerous_module(probe)
+                        or probe.startswith(NETWORK_CALL_PREFIXES)
+                        or probe.startswith(PROCESS_CALL_PREFIXES)
+                        or attr in {"eval", "exec", "compile", "__import__"}
+                    ):
+                        violations.append(
+                            f"{path_line} reaches an execution surface dynamically via {leaf}({attr!r})"
+                        )
             if call.rsplit(".", 1)[-1] in {"eval", "exec"}:
                 violations.append(f"{path_line} calls dynamic execution {call}()")
             elif (

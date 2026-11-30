@@ -80,10 +80,37 @@ if (-not (Test-Path -LiteralPath $sbomPath)) {
         if ($artifactComponents.Count -eq 0) {
             $failures += "SBOM has no release artifact components"
         }
+        # Reconcile the SBOM against the shipped bytes — a shape-only check lets bogus
+        # (wrong hash) or deleted (missing artifact) entries still report OK.
+        $artifactExtensions = @{ ".exe"=1; ".dll"=1; ".msi"=1; ".msix"=1; ".nupkg"=1; ".tgz"=1; ".whl"=1; ".zip"=1 }
+        $sbomPaths = @{}
         foreach ($component in $artifactComponents) {
             $hashes = @($component.hashes | Where-Object { $_.alg -eq "SHA-256" -and $_.content })
             if ($hashes.Count -eq 0) {
                 $failures += "SBOM artifact has no SHA-256 hash: $($component.name)"
+                continue
+            }
+            $pathProp = @($component.properties | Where-Object { $_.name -eq "morphd:artifact-path" })
+            $relative = if ($pathProp.Count -gt 0) { [string]$pathProp[0].value } else { [string]$component.name }
+            $win = $relative -replace '/', '\'
+            $sbomPaths[$win.ToLowerInvariant()] = $true
+            $target = Join-Path $dir $win
+            if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                $failures += "SBOM names an artifact that is not in the release dir: $relative"
+                continue
+            }
+            if ((Get-Sha256Hex -Path $target) -ne ([string]$hashes[0].content).ToLowerInvariant()) {
+                $failures += "SBOM hash does not match the shipped bytes: $relative"
+            }
+        }
+        # And every artifact-typed published file must have an SBOM component.
+        foreach ($file in @(Get-ChildItem -LiteralPath $dir -Recurse -File |
+                Where-Object { $_.Name -notin @("release-manifest.json","SHA256SUMS-windows.txt","signing-status.json","sbom.cdx.json") })) {
+            $ext = $file.Extension.ToLowerInvariant()
+            if (-not $artifactExtensions.ContainsKey($ext)) { continue }
+            $rel = $file.FullName.Substring($dir.Length + 1)
+            if (-not $sbomPaths.ContainsKey($rel.ToLowerInvariant())) {
+                $failures += "published artifact missing from SBOM: $rel"
             }
         }
     } catch {

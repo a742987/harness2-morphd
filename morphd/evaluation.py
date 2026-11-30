@@ -244,6 +244,40 @@ def run_evaluation(
     return report
 
 
+def verify_report_evidence(report: dict) -> None:
+    """Bind an evaluation report to the on-disk run artifacts it claims to summarize.
+
+    ``check_gate`` only reads the report's own self-reported fields, so a promotion driven
+    by a hand-written ``--eval`` file could assert success without ever running the paired
+    evaluation. Every ``done`` cell must reference a real ``run_dir`` whose ``metrics.json``
+    exists and agrees with the reported ``achieved`` value; failed cells (which make the
+    report non-done and are rejected by check_gate anyway) are exempt.
+    """
+    rows = report.get("rows")
+    if not isinstance(rows, list) or not rows:
+        raise EvaluationError("evaluation report has no rows to verify against run evidence")
+    for row in rows:
+        for side in ("base", "candidate"):
+            cell = row.get(side)
+            if not isinstance(cell, dict) or cell.get("status") != "done":
+                continue
+            run_dir = cell.get("run_dir")
+            if not run_dir:
+                raise EvaluationError(
+                    f"done cell in row {row.get('task_ref')!r} ({side}) carries no run_dir evidence"
+                )
+            metrics_path = Path(run_dir) / "metrics.json"
+            if not metrics_path.is_file():
+                raise EvaluationError(
+                    f"run evidence for row {row.get('task_ref')!r} ({side}) is missing: {metrics_path}"
+                )
+            stored = store.read_json(metrics_path) or {}
+            if "achieved" in stored and bool(cell.get("achieved")) != bool(stored.get("achieved")):
+                raise EvaluationError(
+                    f"run evidence disagrees with the report for row {row.get('task_ref')!r} ({side})"
+                )
+
+
 def check_gate(report: dict, *, phase: str = "m1", min_tasks: int | None = None) -> dict:
     failures: list[str] = []
     warnings: list[str] = []

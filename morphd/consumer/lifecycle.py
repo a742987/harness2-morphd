@@ -411,6 +411,9 @@ def _dsh_idle_watcher(service: ConsumerService, home: Path, *, idle_seconds: int
     from .session_import import END_REASONS
 
     seen: dict[str, tuple[float, int]] = {}
+    # session_end is fired once per (path, mtime, size) signature; the idle->end
+    # transition is purely temporal, so unchanged files MUST still be re-evaluated.
+    notified: set[str] = set()
     started_at = _time.time()
 
     def loop():
@@ -432,13 +435,14 @@ def _dsh_idle_watcher(service: ConsumerService, home: Path, *, idle_seconds: int
                     except OSError:
                         continue
                     key = str(path)
-                    marker = seen.get(key)
-                    if marker == (st.st_mtime, st.st_size):
-                        continue
+                    signature = f"{key}|{st.st_mtime}|{st.st_size}"
+                    unchanged = seen.get(key) == (st.st_mtime, st.st_size)
                     seen[key] = (st.st_mtime, st.st_size)
                     if st.st_mtime < started_at - 5:
                         continue
                     if now - st.st_mtime < idle_seconds:
+                        if unchanged:
+                            continue
                         try:
                             active = tasksource.read_session(path)
                             if active.events and active.events[-1].get("type") != "turn/end":
@@ -448,6 +452,12 @@ def _dsh_idle_watcher(service: ConsumerService, home: Path, *, idle_seconds: int
                         except Exception:
                             pass
                         continue
+                    # Idle: the dedup marker must NOT short-circuit this branch — a stable
+                    # session file is exactly what "idle for N seconds" looks like, and
+                    # skipping unchanged files here meant live sessions never auto-analyzed.
+                    if signature in notified:
+                        continue
+                    notified.add(signature)
                     try:
                         finding = tasksource.read_session(path)
                     except Exception:

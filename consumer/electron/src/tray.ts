@@ -31,6 +31,7 @@ export class TrayController {
   private info: ServerInfo;
   private badgeEnabled = false;
   private badgeShown = false;
+  private consecutiveFailures = 0;
 
   constructor(
     info: ServerInfo,
@@ -84,6 +85,7 @@ export class TrayController {
 
   updateInfo(info: ServerInfo): void {
     this.info = info;
+    this.consecutiveFailures = 0;
   }
 
   async refresh(): Promise<void> {
@@ -104,8 +106,16 @@ export class TrayController {
         }
       }
       this.render();
+      this.consecutiveFailures = 0;
     } catch {
-      this.stop();
+      // A single transient /api/status failure (or the 10s abort racing this 5s poll)
+      // must not permanently destroy the tray: main.ts only re-calls updateInfo(), which
+      // is a no-op once this.tray is null. Tolerate the hiccup and only tear down after
+      // several consecutive failures (the engine is genuinely gone).
+      this.consecutiveFailures += 1;
+      if (this.consecutiveFailures >= 3) {
+        this.stop();
+      }
     }
   }
 

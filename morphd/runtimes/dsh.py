@@ -13,7 +13,7 @@ from pathlib import Path
 from .. import _upstream, approvals, budget, config, metrics, pricing, store, winproc
 from ..contract import TaskContract, TaskStore
 from ..runtimes.base import BaseAdapter, PreparedRun, TurnResult, truncate_marked
-from .base import RuntimeError_
+from .base import RuntimeError_, safe_session_id
 
 HT = _upstream.core("tree")
 
@@ -634,6 +634,9 @@ class DshAdapter(BaseAdapter):
         stream_path = events_dir / f"dsh-turn-{turn_index + 1}-stream.jsonl"
         stderr_path = events_dir / f"dsh-turn-{turn_index + 1}-stderr.log"
         profile_id = meta_profile(run_dir)
+        # Session ids are host-controlled (files/streams under DSH_HOME): never place an
+        # unvalidated value in an argv slot (flag smuggling — see runtimes.base.safe_session_id).
+        session_id = safe_session_id(session_id)
         cmd = winproc.command_line(self._binary(), ["--profile", profile_id, "--json"])
         if session_id:
             cmd += ["--session-id", session_id]
@@ -652,20 +655,14 @@ class DshAdapter(BaseAdapter):
         timed_out = False
         try:
             with open(stream_path, "wb") as out, open(stderr_path, "wb") as err:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=workspace,
-                    env=env,
-                    stdout=out,
-                    stderr=err,
-                    timeout=timeout,
-                    check=False,
+                proc = winproc.run_argv(
+                    cmd, cwd=workspace, env=env, stdout=out, stderr=err, timeout=timeout
                 )
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
             exit_code = 124
-        session_from_stream = _stream_session_id(stream_path)
+        session_from_stream = safe_session_id(_stream_session_id(stream_path))
         found = _newest_session(runtime_home, session_id or session_from_stream)
         if found is None:
             stderr = store.read_text_limited(stderr_path, 4000)
@@ -717,7 +714,7 @@ class DshAdapter(BaseAdapter):
             achieved=achieved,
             reason=kind or ("exit-" + str(exit_code) if exit_code else ""),
             bucket=metrics.bucket_of(kind) if kind else "unavailable",
-            session_id=sid or None,
+            session_id=safe_session_id(sid) or None,
             usage=usage,
             tool_events=tool_events,
             turns=steps or (1 if new_events else 0),

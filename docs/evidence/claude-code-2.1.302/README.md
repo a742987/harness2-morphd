@@ -27,8 +27,13 @@ The adapter (`morphd/runtimes/claudecode.py`) implements the documented schema a
 closed** on an unknown top-level event type. It does not fabricate metrics when the result
 event is missing.
 
-The following flags are required by preflight and were present in the captured help:
+Preflight (`morphd/runtimes/claudecode.py:_preflight_runtime`) requires exactly these flags to
+appear in the captured help, and they do:
 
 `-p/--print`, `--output-format`, `--permission-mode`, `--allowedTools`, `--disallowedTools`,
-`--setting-sources`, `--session-id`, `--resume`, `--model`, `--effort`, `--max-budget-usd`,
-`--add-dir`, `--agents`, `--settings`, `--restricted`, `--no-session-persistence`.
+`--setting-sources`, `--session-id`, `--resume`, `--max-budget-usd`, `--strict-mcp-config`.
+
+The adapter additionally passes `--model`, `--effort`, `--add-dir` at run time. Flags such as
+`--agents`, `--settings`, `--restricted` and `--no-session-persistence` are NOT referenced by the
+adapter and are NOT preflight-required; the earlier list conflated captured-help contents with the
+enforced gate.

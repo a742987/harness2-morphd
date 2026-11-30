@@ -162,18 +162,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const refreshData = useCallback(async () => {
     try {
+      // Promise.allSettled: one flaky endpoint must not discard the whole refresh (and
+      // nag with a toast) — adopt the parts that succeeded, keep current state otherwise.
       const [
-        nextStatus,
-        nextSettings,
-        nextProviders,
-        nextHosts,
-        nextSessions,
-        nextCandidates,
-        nextJobs,
-        nextBudget,
-        nextDiagnostics,
-        nextProjects,
-      ] = await Promise.all([
+        statusResult,
+        settingsResult,
+        providersResult,
+        hostsResult,
+        sessionsResult,
+        candidatesResult,
+        jobsResult,
+        budgetResult,
+        diagnosticsResult,
+        projectsResult,
+      ] = await Promise.allSettled([
         api.status(),
         api.settings(),
         api.providers(),
@@ -185,9 +187,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
         api.diagnostics(),
         api.projects(),
       ]);
+      if (statusResult.status === "rejected") throw statusResult.reason;
+      const nextStatus = statusResult.value;
+      const nextSettings = settingsResult.status === "fulfilled" ? settingsResult.value : null;
+      const nextProviders = providersResult.status === "fulfilled" ? providersResult.value : null;
+      const nextHosts = hostsResult.status === "fulfilled" ? hostsResult.value : null;
+      const nextSessions = sessionsResult.status === "fulfilled" ? sessionsResult.value : null;
+      const nextCandidates = candidatesResult.status === "fulfilled" ? candidatesResult.value : null;
+      const nextJobs = jobsResult.status === "fulfilled" ? jobsResult.value : null;
+      const nextBudget = budgetResult.status === "fulfilled" ? budgetResult.value : null;
+      const nextDiagnostics = diagnosticsResult.status === "fulfilled" ? diagnosticsResult.value : null;
+      const nextProjects = projectsResult.status === "fulfilled" ? projectsResult.value : null;
       const previousStates = candidateStates.current;
       const nextStates = new Map<string, string>();
-      for (const candidate of nextCandidates) {
+      for (const candidate of nextCandidates ?? []) {
         const state = String(candidate.state);
         nextStates.set(candidate.id, state);
         if (!candidate.automatic) continue;
@@ -217,18 +230,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
       candidateStates.current = nextStates;
       candidatesPrimed.current = true;
       setStatus(nextStatus);
-      setSettings(nextSettings);
-      setProviders(nextProviders);
-      setHosts(nextHosts);
-      setSessions(nextSessions);
-      setCandidates(nextCandidates);
-      setJobs(nextJobs);
-      setBudget(nextBudget);
-      setDiagnostics(nextDiagnostics);
-      setProjects(nextProjects);
+      if (nextSettings) setSettings(nextSettings);
+      if (nextProviders) setProviders(nextProviders);
+      if (nextHosts) setHosts(nextHosts);
+      if (nextSessions) setSessions(nextSessions);
+      if (nextCandidates) setCandidates(nextCandidates);
+      if (nextJobs) setJobs(nextJobs);
+      if (nextBudget) setBudget(nextBudget);
+      if (nextDiagnostics) setDiagnostics(nextDiagnostics);
+      if (nextProjects) setProjects(nextProjects);
       setConnected(true);
       setFatal("");
-      if (!dismissed.current) {
+      if (!dismissed.current && nextHosts && nextProviders && nextSettings) {
         const missing =
           nextHosts.filter((h) => h.installed || h.compatible).length === 0 ||
           nextProviders.providers.length === 0 ||

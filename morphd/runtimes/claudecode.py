@@ -13,7 +13,7 @@ from pathlib import Path
 from .. import _upstream, budget, config, pricing, store, winproc
 from ..contract import TaskContract, TaskStore
 from ..runtimes.base import BaseAdapter, PreparedRun, TurnResult, truncate_marked
-from .base import RuntimeError_
+from .base import RuntimeError_, safe_session_id
 
 HT = _upstream.core("tree")
 
@@ -356,6 +356,9 @@ class ClaudeCodeAdapter(BaseAdapter):
         events_dir.mkdir(exist_ok=True)
         stream_path = events_dir / f"claude-turn-{turn_index + 1}-stream.jsonl"
         stderr_path = events_dir / f"claude-turn-{turn_index + 1}-stderr.log"
+        # The carried session id may originate from the host's own stream output: validate
+        # before it reaches --session-id/--resume argv (flag smuggling — see safe_session_id).
+        session_id = safe_session_id(session_id)
         new_session = session_id is None
         sid = str(uuid.uuid4()) if new_session else str(session_id)
         argv = [
@@ -400,16 +403,19 @@ class ClaudeCodeAdapter(BaseAdapter):
             with open(stream_path, "w", encoding="utf-8") as out, open(
                 stderr_path, "w", encoding="utf-8"
             ) as err:
-                proc = subprocess.run(
+                # encoding="utf-8": without it, text-mode stdin is encoded with the OS
+                # locale codepage (cp936/GBK on zh-CN Windows), so a CJK/emoji prompt
+                # crashes or is delivered as mojibake. Also tree-kills on timeout.
+                proc = winproc.run_argv(
                     argv,
                     cwd=workspace,
                     env=env,
-                    input=prompt,
+                    stdin_data=prompt,
                     text=True,
+                    encoding="utf-8",
                     stdout=out,
                     stderr=err,
                     timeout=timeout,
-                    check=False,
                 )
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
@@ -509,7 +515,7 @@ class ClaudeCodeAdapter(BaseAdapter):
             achieved=achieved,
             reason=reason,
             bucket=bucket,
-            session_id=result_session or sid,
+            session_id=safe_session_id(result_session) or sid,
             usage=usage,
             tool_events=tool_events,
             turns=turns or (1 if events else 0),

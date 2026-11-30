@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import socket
 import time
@@ -47,16 +48,31 @@ class Completion:
 
 
 def _is_local_url(base_url: str) -> bool:
+    """Locality is decided from the RESOLVED address, never from a client-supplied flag.
+
+    PRD C.3.9 permits plain http only for machine-local endpoints: loopback, RFC1918 /
+    link-local LAN (e.g. Ollama on another box), and ``.local`` mDNS names.
+    """
     try:
         host = urllib.parse.urlparse(base_url).hostname or ""
     except ValueError:
         return False
-    if host in ("localhost", "::1", "0.0.0.0"):
+    host = host.strip("[]")
+    if host in ("localhost", "::", "0.0.0.0") or host.endswith(".local"):
         return True
     try:
-        return socket.gethostbyname(host).startswith("127.")
+        infos = socket.getaddrinfo(host, None)
     except OSError:
         return False
+    for info in infos:
+        address = info[4][0]
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_link_local or ip.is_private:
+            return True
+    return False
 
 
 def _redact_payload(value):
@@ -84,8 +100,11 @@ def validate_provider(payload: dict, *, provider_id: str = "") -> dict:
     if parsed.username or parsed.password:
         raise ConsumerError("INVALID_REQUEST", "Base URL 不能包含凭据。", "把 Key 填到单独的字段。")
     # C.3.9: provider clients talk directly to the user endpoint over HTTPS; only a
-    # loopback/LAN endpoint (e.g. Ollama) may stay on plain http.
-    local = _is_local_url(base_url) or bool(payload.get("local"))
+    # loopback/LAN endpoint (e.g. Ollama) may stay on plain http. Locality is decided
+    # ONLY from the URL itself — a client-supplied "local" flag must never relax the
+    # HTTPS rule, the pricing confirmation, or the data-policy ack (a config bundle or
+    # buggy UI could otherwise price all spend at $0 and bypass the budget gates).
+    local = _is_local_url(base_url)
     if parsed.scheme == "http" and not local:
         raise ConsumerError(
             "INVALID_REQUEST",
@@ -177,7 +196,14 @@ def compute_cost(provider: dict, usage: dict) -> tuple[float | None, bool]:
     cache_write = int(usage.get("cache_write_tokens", 0) or 0)
     output = int(usage.get("output_tokens", 0) or 0)
     reasoning = int(usage.get("reasoning_tokens", 0) or 0)
-    billable_input = max(0, input_tokens - cached - cache_write)
+    # OpenAI/Gemini report input/prompt tokens INCLUDING cached ones, so the cache rate
+    # is applied by SUBTRACTING the cached slice. Anthropic's input_tokens is already the
+    # disjoint non-cached count (cache_read/cache_creation are separate fields); subtracting
+    # again deletes real input from the bill and undercounts spend against the budget gate.
+    if provider.get("protocol") == "anthropic":
+        billable_input = input_tokens
+    else:
+        billable_input = max(0, input_tokens - cached - cache_write)
     cost = (
         billable_input * float(price.get("input_per_million", 0)) / 1_000_000
         + cached * float(price.get("cached_input_per_million", 0)) / 1_000_000
@@ -217,6 +243,9 @@ class ProviderClient:
         self.timeout = int(provider.get("timeout_s", DEFAULT_TIMEOUT) or DEFAULT_TIMEOUT)
         self.test_mode = False
         self._opener = urllib.request.build_opener()
+        # Number of HTTP attempts the last successful _post() consumed (retries are real
+        # billed calls); surfaced in usage["provider_attempts"] for cost auditing.
+        self.last_attempts = 1
 
     # --- wire formats ---------------------------------------------------------
     def _headers(self) -> dict[str, str]:
@@ -252,6 +281,7 @@ class ProviderClient:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     body = resp.read()
                     latency = int((time.monotonic() - started) * 1000)
+                    self.last_attempts = attempt + 1
                     try:
                         return json.loads(body.decode("utf-8", errors="replace") or "{}"), latency
                     except ValueError:
@@ -450,6 +480,7 @@ class ProviderClient:
                     }
                 )
             usage = self._normalise_usage("openai", raw.get("usage") or {})
+            usage["provider_attempts"] = self.last_attempts
             return self._finish(text, calls, usage, latency, str(choice.get("finish_reason", "")), started)
         except (IndexError, TypeError) as exc:
             raise ConsumerError(
@@ -534,6 +565,7 @@ class ProviderClient:
                     }
                 )
         usage = self._normalise_usage("anthropic", raw.get("usage") or {})
+        usage["provider_attempts"] = self.last_attempts
         return self._finish(
             "".join(text_parts), calls, usage, latency, str(raw.get("stop_reason", "")), started
         )
@@ -626,6 +658,7 @@ class ProviderClient:
                         }
                     )
         usage = self._normalise_usage("gemini", raw)
+        usage["provider_attempts"] = self.last_attempts
         return self._finish("".join(text_parts), calls, usage, latency, finish, started)
 
     # --- connection test ------------------------------------------------------
@@ -960,11 +993,19 @@ class ProvidersManager:
             clean["key_hint"] = hint
             old_ref = existing.get("key_ref")
             if old_ref and old_ref != ref:
-                self.keyvault.delete(old_ref)
+                if not self.keyvault.delete(old_ref):
+                    # The new key is live; surfacing a hard error here would block the
+                    # rotation, so log an orphan marker diagnostics can surface instead.
+                    self.store.append_log("provider_key_orphaned", provider_id=provider_id, stage="rotation")
         elif bool(payload.get("clear_key")):
             # PRD §9 key lifecycle: revoke/rotate a key while keeping the provider record.
             if existing.get("key_ref"):
-                self.keyvault.delete(existing["key_ref"])
+                if not self.keyvault.delete(existing["key_ref"]):
+                    raise ConsumerError(
+                        "KEY_DELETE_FAILED",
+                        "凭据管理器未能删除该密钥,密钥引用已保留以便重试。",
+                        "重试清除,或在 Windows 凭据管理器中手动删除 morphd 条目。",
+                    )
             clean["key_ref"] = ""
             clean["key_hint"] = ""
             self.store.append_log("provider_key_cleared", provider_id=provider_id)
@@ -989,7 +1030,12 @@ class ProvidersManager:
                 kept.append(provider)
         if target is None:
             raise ConsumerError("PROVIDER_NOT_CONFIGURED", "这个服务商不存在。", "刷新模型页。")
-        self.keyvault.delete(target.get("key_ref"))
+        if not self.keyvault.delete(target.get("key_ref")):
+            raise ConsumerError(
+                "KEY_DELETE_FAILED",
+                "凭据管理器未能删除该服务商的密钥,记录已保留以便重试。",
+                "重试删除,或在 Windows 凭据管理器中手动删除 morphd 条目。",
+            )
         providers["providers"] = kept
         self._save(providers)
         self.store.append_log("provider_deleted", provider_id=provider_id)
@@ -997,12 +1043,13 @@ class ProvidersManager:
     def delete_all(self) -> dict:
         providers = self._load()
         removed = [str(provider.get("id") or "") for provider in providers["providers"]]
-        for provider in providers["providers"]:
-            self.keyvault.delete(provider.get("key_ref"))
+        failures = sum(1 for provider in providers["providers"] if not self.keyvault.delete(provider.get("key_ref")))
         providers["providers"] = []
         self._save(providers)
-        self.store.append_log("providers_deleted", count=len(removed))
-        return {"ok": True, "deleted": len(removed), "ids": removed}
+        # A wipe-all must not abort mid-loop with half-removed records; failures are
+        # surfaced in the response + log instead so the user can clean CM manually.
+        self.store.append_log("providers_deleted", count=len(removed), key_delete_failures=failures)
+        return {"ok": True, "deleted": len(removed), "ids": removed, "key_delete_failures": failures}
 
     def test(self, provider_id: str | None, payload: dict | None, temporary_key: str | None = None) -> dict:
         # C.4.3 documents `{temporary_key?}` on the test endpoint while older clients send

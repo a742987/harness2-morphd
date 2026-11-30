@@ -92,6 +92,8 @@ def _isolate(monkeypatch, tmp_path: Path) -> None:
         {kind: [tmp_path / f"nohome-{kind}"] for kind in hosts_module.DEFAULT_CONFIG_DIR},
     )
     monkeypatch.setattr(hosts_module, "_common_bin_dirs", lambda: [])
+    # CLAUDE.md: never fall back to the real registry in discovery tests.
+    monkeypatch.setattr(hosts_module, "winreg", None, raising=False)
     monkeypatch.setattr(hosts_module, "host_running", lambda kind: False)
 
 

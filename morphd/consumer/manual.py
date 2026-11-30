@@ -154,7 +154,9 @@ def _matches_project(host: str, path: Path, project_root: Path) -> bool:
     except (OSError, RuntimeError, ValueError):
         return False
     try:
-        return session_root == project or session_root.is_relative_to(project) or project.is_relative_to(session_root)
+        # Sessions run from a PARENT of the scope were started outside this project —
+        # attributing them here would leak sibling projects' content into this scope.
+        return session_root == project or session_root.is_relative_to(project)
     except ValueError:
         return False
 
@@ -359,10 +361,37 @@ class ManualProjectManager:
                 f"没有找到属于这个项目的 {label} 本地会话。",
                 "先在这个项目中完成一次会话，或检查只读项目选择的配置文件夹。",
             )
+        # §5.8 gates are absolute and apply to manual imports too: this path used to
+        # call save_session(include_content=True by default) and thereby bypassed
+        # never_learn and paused recording=none entirely.
+        from .attention import AttentionManager
+        from .settings import ProjectManager, SettingsManager
+
+        settings = SettingsManager(self.store).load()
+        recording = str(settings.get("privacy", {}).get("paused_session_recording", "minimal"))
+        project = ProjectManager(self.store).for_root(Path(project_root)) or {}
+        if project.get("never_learn"):
+            raise ConsumerError(
+                "NEVER_LEARN",
+                "该项目已设为永不学习，手动导入同样不会保存内容。",
+                "如需导入，请先取消「永不学习此项目」。",
+            )
+        paused = AttentionManager(self.store).is_paused()
+        if paused and recording == "none":
+            raise ConsumerError(
+                "PAUSED",
+                "暂停期间不保存任何会话内容。",
+                "恢复学习后再导入。",
+            )
         context = ingest(
             host=host,
             events_path=session_path,
             workspace=project_root,
             project_root=project_root,
         )
-        return save_session(self.store, context, source_workspace=project_root)
+        return save_session(
+            self.store,
+            context,
+            source_workspace=project_root,
+            include_content=not paused,
+        )

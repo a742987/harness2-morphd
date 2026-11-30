@@ -367,6 +367,33 @@ def import_bundle(store: ConsumerStore, bundle, *, confirm: bool = False) -> dic
     return {"ok": True, "conflicts": conflicts, "imported": imported}
 
 
+def _purge_spool(store: ConsumerStore, session_ids: set[str]) -> int:
+    """FR-C9 residue: intake spool files carry the UNREDACTED host payload (user_turns
+    text, absolute paths) until the deferred ingest succeeds. Deleting a session — or
+    letting one expire — must remove its spooled raw copy too, not just the record.
+    Returns the number of files removed."""
+    spool = store.home / "spool"
+    dropped = 0
+    if not spool.is_dir():
+        return 0
+    for path in sorted(spool.glob("*.json")) + sorted(spool.glob("*.failed")):
+        try:
+            payload = engine_store.read_json(path)
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        inner = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+        sid = str(inner.get("session_id") or inner.get("sessionId") or payload.get("session_id") or "")
+        if sid and sid in session_ids:
+            try:
+                path.unlink()
+                dropped += 1
+            except OSError:
+                pass
+    return dropped
+
+
 def _purge_derived(
     store: ConsumerStore,
     *,
@@ -456,6 +483,7 @@ def delete_scope(
             store.delete_record("sessions", str(record.get("id")))
             shutil.rmtree(store.home / "sessions" / str(record.get("id")), ignore_errors=True)
             removed["sessions"] += 1
+    removed["files"] += _purge_spool(store, session_ids)
     for record in candidates:
         if match(record) or record.get("session_id") in session_ids:
             candidate_ids.add(str(record.get("id")))
@@ -525,7 +553,8 @@ def delete_scope(
 def retention_sweep(store: ConsumerStore, *, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     settings = SettingsManager(store).load()
-    default_days = int(settings.get("privacy", {}).get("retention_days", 30))
+    _default_raw = settings.get("privacy", {}).get("retention_days", 30)
+    default_days = int(30 if _default_raw is None else _default_raw)
     projects = {p["id"]: p for p in ProjectManager(store).list() if p.get("id")}
     removed = {"sessions": 0, "jobs": 0, "candidates": 0}
     session_project = {}
@@ -533,7 +562,13 @@ def retention_sweep(store: ConsumerStore, *, now: datetime | None = None) -> dic
     for session in store.list_records("sessions"):
         pid = session.get("project_id")
         session_project[session.get("id")] = pid
-        days = int((projects.get(pid, {}) or {}).get("retention_days") or default_days)
+        # 0 is a real value ("Forever"), not a missing one: never `or`-collapse it to
+        # the default, or choosing 永久 would still delete the user's data at 30 days.
+        project_days = (projects.get(pid, {}) or {}).get("retention_days")
+        try:
+            days = default_days if project_days is None else int(project_days)
+        except (TypeError, ValueError):
+            days = default_days
         if days <= 0:
             continue
         try:
@@ -575,8 +610,9 @@ def retention_sweep(store: ConsumerStore, *, now: datetime | None = None) -> dic
                 pass
             shutil.rmtree(store.home / "candidates" / cid, ignore_errors=True)
             removed["candidates"] += 1
-    # FR-C9: expiring a session also expires its derived proposal cache and id-tagged
-    # journal rows (C.4.2 retention must not leave residue behind).
+    # FR-C9: expiring a session also expires its derived proposal cache, id-tagged
+    # journal rows, and any still-spooling raw intake payload (no residue behind).
+    removed["spool"] = _purge_spool(store, deleted_session_ids)
     removed["cache"], removed["journal"] = _purge_derived(
         store, session_ids=deleted_session_ids, job_ids=deleted_job_ids
     )

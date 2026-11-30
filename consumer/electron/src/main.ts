@@ -540,6 +540,11 @@ if (!gotLock) {
     tray?.stop();
     // A host wrapper owns its host and engine; never kill the user's host here.
     if (child && !child.killed && !childOwnsHost) {
+      // A config-only engine binds the loopback server in an inner (onefile) process;
+      // killing only the outer PID orphans that server past app.quit(). Ask the engine
+      // to stop gracefully via the same runtime/shell-quit marker the tray path uses
+      // (run_server polls it), then keep child.kill() as the hard fallback.
+      requestStopLearning(home);
       child.kill();
     }
   });

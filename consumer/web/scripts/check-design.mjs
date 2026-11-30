@@ -83,6 +83,11 @@ for (const path of scanTargets) {
   if (/hsla?\(/i.test(text)) errors.push(`${rel}: hsla() is forbidden`);
   if (/gradient\(/i.test(text)) errors.push(`${rel}: gradients are forbidden`);
   if (/opacity\s*:/i.test(text)) errors.push(`${rel}: opacity is forbidden in UI colors`);
+  // Transparency/tint vectors beyond rgba()/opacity: CSS filters, color-mix(), blend modes.
+  if (/filter\s*:\s*[^;}]*?(opacity|blur|brightness|contrast)\(/i.test(text))
+    errors.push(`${rel}: CSS filter-based transparency/blur is forbidden`);
+  if (/color-mix\(/i.test(text)) errors.push(`${rel}: color-mix() is forbidden (transparency/off-token tint)`);
+  if (/(?:mix|background)-blend-mode\s*:/i.test(text)) errors.push(`${rel}: blend modes are forbidden`);
   // Named CSS colors used as a UI value (not inside JS identifiers or comments with
   // punctuation) — matched only in value position of a color-ish property. var()
   // aliases resolve to design tokens at runtime, so strip them before word matching.

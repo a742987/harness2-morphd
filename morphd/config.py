@@ -132,7 +132,11 @@ class Settings:
                 "MORPHD_CLAUDE_DISALLOWED_TOOLS", DEFAULT_CLAUDE_DISALLOWED_TOOLS
             ),
             approver_tools=_env("MORPHD_APPROVER_ALLOW_TOOLS", DEFAULT_APPROVER_TOOLS),
-            approver_deny=_env("MORPHD_APPROVER_DENY", DEFAULT_APPROVER_DENY),
+            # A blank/typo'd MORPHD_APPROVER_DENY used to drop every non-network deny
+            # pattern (git push, rm -rf, ...) while leaving the run looking configured.
+            # Empty means "unset": keep the safe default; the deny list can only be
+            # replaced by a non-empty value.
+            approver_deny=_env("MORPHD_APPROVER_DENY") or DEFAULT_APPROVER_DENY,
             models=models,
             binaries=binaries,
             pins=dict(RUNTIME_PINS),

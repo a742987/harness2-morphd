@@ -125,32 +125,42 @@ class CandidateManager:
                 "查看安全原因，或重新分析。",
                 details={"violations": check.violations, "findings": check.findings},
             )
-        snapshot = self.snapshots.create(
-            kind=candidate["host"],
-            project_root=candidate["project"],
-            reason="apply",
-            candidate_id=candidate_id,
-        )
         changed = {
             rel: (candidate.get("candidate_tree") or {})[rel]
             for rel in candidate.get("files_changed", []) or []
             if rel in (candidate.get("candidate_tree") or {})
         }
-        try:
-            # C.4.4: re-verify each target's pre-image INSIDE the write lock against the
-            # candidate's base content, closing the check-vs-write TOCTOU window.
-            expected_hashes = {
-                rel: engine_store.sha256_text(base_tree.get(rel) or "") for rel in changed
-            }
-            self.hosts.apply_tree(
-                candidate["host"],
-                changed,
-                project_root=candidate.get("project"),
-                expected_hashes=expected_hashes,
+        # Snapshot + write run inside ONE "harness-apply" critical section. A snapshot
+        # taken outside the lock let a losing concurrent applier restore its own
+        # pre-apply state after the winner had already written — silently reverting the
+        # winner's harness files on the APPLY_CONFLICT rollback path.
+        with self.store.lock("harness-apply"):
+            snapshot = self.snapshots.create(
+                kind=candidate["host"],
+                project_root=candidate["project"],
+                reason="apply",
+                candidate_id=candidate_id,
             )
-        except Exception:
-            self.snapshots.restore(snapshot)
-            raise
+            try:
+                # C.4.4: re-verify each target's pre-image INSIDE the write lock against the
+                # candidate's base content, closing the check-vs-write TOCTOU window.
+                expected_hashes = {
+                    rel: engine_store.sha256_text(base_tree.get(rel) or "") for rel in changed
+                }
+                self.hosts.apply_tree(
+                    candidate["host"],
+                    changed,
+                    project_root=candidate.get("project"),
+                    expected_hashes=expected_hashes,
+                    lock_name=None,
+                )
+            except Exception:
+                # snapshots.restore only rewrites files captured before apply; candidate-
+                # ADDED files must be unlinked here too or a rejected payload stays on disk
+                # while the record claims the change was auto-reverted.
+                self.snapshots.restore(snapshot, take_lock=False)
+                self._remove_added_files(candidate, snapshot, changed)
+                raise
         current_after = self.current_tree(candidate)
         # C.4.4 hard condition #1 producer: re-scan the harness as it now exists on disk.
         # If the applied state fails the same policy the stored candidate passed, something
@@ -163,7 +173,9 @@ class CandidateManager:
             appetite_name=effective.get("change_appetite", "conservative"),
         )
         if not post.ok:
-            self.snapshots.restore(snapshot)
+            with self.store.lock("harness-apply"):
+                self.snapshots.restore(snapshot, take_lock=False)
+                self._remove_added_files(candidate, snapshot, changed)
             trial = dict(candidate.get("trial") or {})
             observed = list(trial.get("observed") or [])
             observed.append(
@@ -231,6 +243,33 @@ class CandidateManager:
         )
         return candidate
 
+    def _remove_added_files(self, candidate: dict, snapshot: dict, written: dict[str, str]) -> None:
+        """Unlink files an apply created but the snapshot never captured.
+
+        ``snapshots.restore`` only rewrites manifest entries (files that existed BEFORE
+        apply), so candidate-added files would otherwise survive every automatic rollback
+        path. Mirrors ``revert()``'s content-match guard: only unlink what we actually
+        wrote, never a file the user created or edited in the meantime. Caller holds the
+        "harness-apply" lock.
+        """
+        existing_rels = {str(entry.get("rel")) for entry in snapshot.get("entries", [])}
+        for rel, text in written.items():
+            if rel in existing_rels:
+                continue
+            target = self.hosts.target_for(
+                candidate["host"], rel, project_root=candidate.get("project")
+            )
+            try:
+                if not target.is_file():
+                    continue
+                current = engine_store.sha256_text(
+                    target.read_text(encoding="utf-8", errors="replace")
+                )
+                if current == engine_store.sha256_text(text):
+                    target.unlink()
+            except OSError:
+                pass
+
     def revert(self, candidate_id: str, *, confirm: bool = False, reason: str = "manual") -> dict:
         if not confirm:
             raise ConsumerError("INVALID_REQUEST", "撤销前需要确认。", "在历史页点击“撤销”。")
@@ -278,17 +317,19 @@ class CandidateManager:
                 if str(entry.get("rel")) in target_rels
             ],
         }
-        self.snapshots.restore(filtered)
-        # Remove files that the candidate created, but only if they still match what we wrote.
-        for rel in candidate.get("added_files", []) or []:
-            target = self.hosts.target_for(candidate["host"], rel, project_root=candidate.get("project"))
-            expected = (candidate.get("candidate_tree") or {}).get(rel)
-            if target.is_file() and expected is not None:
-                if engine_store.sha256_text(target.read_text(encoding="utf-8", errors="replace")) == engine_store.sha256_text(expected):
-                    try:
-                        target.unlink()
-                    except OSError:
-                        pass
+        with self.store.lock("harness-apply"):
+            self.snapshots.restore(filtered, take_lock=False)
+            # Removing added files INSIDE the same critical section closes the window where a
+            # concurrent apply could write between the restore and the unlink.
+            for rel in candidate.get("added_files", []) or []:
+                target = self.hosts.target_for(candidate["host"], rel, project_root=candidate.get("project"))
+                expected = (candidate.get("candidate_tree") or {}).get(rel)
+                if target.is_file() and expected is not None:
+                    if engine_store.sha256_text(target.read_text(encoding="utf-8", errors="replace")) == engine_store.sha256_text(expected):
+                        try:
+                            target.unlink()
+                        except OSError:
+                            pass
         candidate.update(
             {
                 "state": "reverted",

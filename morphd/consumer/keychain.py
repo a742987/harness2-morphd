@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import secrets
+import weakref
 from pathlib import Path
 
 from .. import store as engine_store
@@ -159,9 +160,32 @@ class EncryptedVault:
 
 
 class KeyVault:
-    """Facade selecting keychain or encrypted vault and issuing stable key refs."""
+    """Facade selecting keychain or encrypted vault and issuing stable key refs.
+
+    EncryptedVault keeps the unlocked passphrase/decrypt cache IN MEMORY, so every
+    component operating on the same MORPHD_HOME MUST share ONE KeyVault instance or a
+    `vault_unlock` call on one instance leaves the others locked. __new__ returns a
+    per-resolved-home singleton (weakly referenced so it is GC'd once no service holds
+    it); distinct homes get distinct vaults, preserving test isolation via unique
+    tmp_path values.
+    """
+
+    _instances: "weakref.WeakValueDictionary[str, KeyVault]" = weakref.WeakValueDictionary()
+
+    def __new__(cls, home: Path) -> "KeyVault":
+        key = str(Path(home).resolve())
+        existing = cls._instances.get(key)
+        if existing is not None:
+            return existing
+        instance = super().__new__(cls)
+        cls._instances[key] = instance
+        instance._initialized = False
+        return instance
 
     def __init__(self, home: Path):
+        if self._initialized:
+            return
+        self._initialized = True
         self.home = Path(home)
         self.vault_path = self.home / "vault.enc"
         self.vault = EncryptedVault(self.vault_path)
@@ -232,21 +256,28 @@ class KeyVault:
             return None
         return self.vault.get(provider_id)
 
-    def delete(self, ref: str | None) -> None:
+    def delete(self, ref: str | None) -> bool:
+        """True = secret gone (or never existed); False = deletion FAILED but the secret
+        may still sit in Credential Manager. Swallowing real failures used to let callers
+        drop the key_ref while the secret survived unreachable."""
         parsed = self.parse_ref(ref)
         if not parsed:
-            return
+            return True
         backend, provider_id = parsed
         if backend == "keychain":
             keyring = _keyring_module()
             if keyring is not None:
                 try:
                     keyring.delete_password(SERVICE, f"provider:{provider_id}")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # "nothing to delete" is benign; anything else must surface.
+                    if "PasswordDelete" in type(exc).__name__ or "not found" in str(exc).lower():
+                        return True
+                    return False
         else:
             self.vault.delete(provider_id)
+        return True
 
-    def delete_all(self, refs: list[str]) -> None:
-        for ref in refs:
-            self.delete(ref)
+    def delete_all(self, refs: list[str]) -> int:
+        """Returns the number of refs whose secret could NOT be confirmed deleted."""
+        return sum(1 for ref in refs if not self.delete(ref))
