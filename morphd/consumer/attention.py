@@ -7,6 +7,7 @@ surfaced proactively. Everything suppressed remains in the local inbox.
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -60,8 +61,13 @@ class AttentionManager:
         """
         with self.store.lock("state"):
             state = self.state()
+            before = copy.deepcopy(state)
             value = mutator(state)
-            self.store.write_json(self.store.runtime_state_path, state)
+            # Most hook-path calls are no-ops (no pending incognito, no active session).
+            # Writing state.json + fsync on every SessionEnd made the p95 enqueue budget
+            # depend on disk latency; only persist an actual change.
+            if state != before:
+                self.store.write_json(self.store.runtime_state_path, state)
         return state if value is None else value
 
     def update(self, **changes) -> dict:
