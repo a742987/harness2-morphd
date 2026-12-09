@@ -71,6 +71,12 @@ jobs:
       - name: Visual / a11y / keyboard matrix
         if: env.MORPHD_FULL_SUITE == '1'
         run: npm run web:visual
+      - name: Visual failure summary
+        if: failure() && env.MORPHD_FULL_SUITE == '1'
+        shell: pwsh
+        run: |
+          $summary = "docs/evidence/visual-a11y-summary.md"
+          if (Test-Path $summary) { Get-Content $summary -Raw }
       # C.5 blocking 打包 stage smoke: the full release pipeline (engine PyInstaller
       # binary via engine:build, platform package via package:win, npm tarballs, Electron
       # dist with portable required / NSIS optional, SBOM, signing status, checksums —

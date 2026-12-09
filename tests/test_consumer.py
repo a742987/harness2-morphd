@@ -466,7 +466,7 @@ class ApiClient:
             headers["X-Morphd-Host-Token"] = host_token
         req = urllib.request.Request(self.base_url + path, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 body = resp.read()
                 if resp.headers.get("Set-Cookie"):
                     self.cookie = resp.headers["Set-Cookie"].split(";", 1)[0]

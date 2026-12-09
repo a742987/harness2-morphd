@@ -116,6 +116,13 @@ jobs:
       - name: Visual and accessibility matrix
         run: npm --prefix consumer/web run test:visual:matrix
 
+      - name: Visual failure summary
+        if: failure()
+        shell: pwsh
+        run: |
+          $summary = "docs/evidence/visual-a11y-summary.md"
+          if (Test-Path $summary) { Get-Content $summary -Raw }
+
       - name: CLI package tests
         run: npm --prefix packages/cli test
 

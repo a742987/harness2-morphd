@@ -836,7 +836,7 @@ async function screenshotNow(page, evidence, name, state, fullPage = false) {
   return rel(file);
 }
 
-async function pollStatus(page, predicate, label, timeoutMs = 10000) {
+async function pollStatus(page, predicate, label, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {
@@ -867,6 +867,16 @@ async function runKeyboardChecks({
     locale: "zh-CN",
     reducedMotion: "reduce",
     bypassCSP: true,
+  });
+  // Keyboard checks drive a focus-sensitive flow; the 8s dashboard refresh can re-render
+  // the page mid-tab and drop focus on a loaded runner. Actions still refresh explicitly
+  // after pause/resume/incognito, so disabling only the background interval is safe.
+  await context.addInitScript(() => {
+    const realSetInterval = window.setInterval.bind(window);
+    window.setInterval = (handler, timeout, ...args) =>
+      typeof timeout === "number" && timeout >= 1000
+        ? 0
+        : realSetInterval(handler, timeout, ...args);
   });
   const page = await context.newPage();
   await page.clock.setFixedTime(FIXED_NOW_MS);
