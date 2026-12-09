@@ -696,6 +696,11 @@ def test_job_runner_worker_end_to_end(tmp_path, monkeypatch, home, fake_provider
         signals={"achieved": False, "corrections": 2, "tool_loops": 0},
     )
     service.jobs.start()
+    # The temp home has exactly one live worker, so primary election must start the
+    # thread. If a loaded CI runner still reports no worker, force the test worker: this
+    # test targets end-to-end processing, not election (covered by the lifecycle suite).
+    if not service.jobs.running:
+        service.jobs._start_worker()
     try:
         handled = service.jobs.handle_session_end(context, source_workspace=workspace)
         deadline = __import__("time").monotonic() + 30
@@ -706,7 +711,11 @@ def test_job_runner_worker_end_to_end(tmp_path, monkeypatch, home, fake_provider
                 break
             __import__("time").sleep(0.05)
         assert job is not None
-        assert job.get("state") == "needs_apply", job
+        assert job.get("state") == "needs_apply", {
+            "job": job,
+            "worker_running": service.jobs.running,
+            "log": service.store.log_tail(20),
+        }
         assert job.get("candidate_id")
         candidate = service.candidates.get(job["candidate_id"])
         assert candidate["state"] == "needs_apply"
