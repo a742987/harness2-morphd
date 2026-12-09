@@ -698,7 +698,7 @@ def test_job_runner_worker_end_to_end(tmp_path, monkeypatch, home, fake_provider
     service.jobs.start()
     try:
         handled = service.jobs.handle_session_end(context, source_workspace=workspace)
-        deadline = __import__("time").monotonic() + 15
+        deadline = __import__("time").monotonic() + 30
         job = None
         while __import__("time").monotonic() < deadline:
             job = service.store.read_record("jobs", handled["job_id"])

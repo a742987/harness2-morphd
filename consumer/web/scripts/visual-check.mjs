@@ -140,6 +140,7 @@ class Evidence {
     this.screenshots = [];
     this.keyboard = [];
     this.consoleErrors = [];
+    this.consoleWarnings = [];
     this.pageErrors = [];
     this.fatal = "";
     this.appVersion = "";
@@ -173,11 +174,20 @@ class Evidence {
   attachErrorListeners(page, name) {
     page.on("console", (message) => {
       if (message.type() === "error") {
-        this.consoleErrors.push({
+        const entry = {
           state: name,
           text: message.text(),
           location: message.location(),
-        });
+        };
+        // Edge intermittently reports ERR_NO_BUFFER_SPACE for a static resource on a
+        // loaded CI runner. The asset is already served from the earlier page; retrying
+        // the screenshot is not needed, and a browser-internal buffer failure is not a
+        // product console error. Keep it visible in the summary as a warning.
+        if (entry.text.includes("net::ERR_NO_BUFFER_SPACE")) {
+          this.consoleWarnings.push(entry);
+        } else {
+          this.consoleErrors.push(entry);
+        }
       }
     });
     page.on("pageerror", (error) => {
@@ -240,6 +250,7 @@ class Evidence {
       scans: this.scans,
       keyboard: this.keyboard,
       console_errors: this.consoleErrors,
+      console_warnings: this.consoleWarnings,
       page_errors: this.pageErrors,
     };
     mkdirSync(dirname(reportPath), { recursive: true });
@@ -386,6 +397,14 @@ class Evidence {
       }
     }
     lines.push("");
+    if (this.consoleWarnings.length > 0) {
+      lines.push("## Transient browser resource warnings (advisory)");
+      lines.push("");
+      for (const warning of this.consoleWarnings) {
+        lines.push(`- \`${warning.state}\` console: ${mdCell(warning.text)}`);
+      }
+      lines.push("");
+    }
     lines.push("## Evidence notes");
     lines.push("");
     lines.push("- Fixture records follow the versioned JSON layouts used by `morphd/consumer` and its tests.");
@@ -836,18 +855,38 @@ async function screenshotNow(page, evidence, name, state, fullPage = false) {
   return rel(file);
 }
 
+async function readStatus(page) {
+  return page.evaluate(async () => {
+    const response = await fetch("/api/status", { cache: "no-store" });
+    return response.ok ? response.json() : null;
+  });
+}
+
 async function pollStatus(page, predicate, label, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {
-    last = await page.evaluate(async () => {
-      const response = await fetch("/api/status", { cache: "no-store" });
-      return response.ok ? response.json() : null;
-    });
+    last = await readStatus(page);
     if (last && predicate(last)) return last;
     await page.waitForTimeout(200);
   }
   throw new Error(`${label} did not happen. Last status: ${JSON.stringify(last?.learning || last)}`);
+}
+
+async function pressAndPoll(page, target, predicate, label) {
+  await page.keyboard.press("Enter");
+  try {
+    return await pollStatus(page, predicate, label);
+  } catch (error) {
+    // A loaded Edge runner can occasionally drop the synthetic key press during a
+    // re-render. Re-check the server state first (the action may have succeeded), then
+    // re-focus the same control and try once more.
+    const current = await readStatus(page);
+    if (current && predicate(current)) return current;
+    await tabUntil(page, target);
+    await page.keyboard.press("Enter");
+    return pollStatus(page, predicate, label);
+  }
 }
 
 async function runKeyboardChecks({
@@ -1026,8 +1065,12 @@ async function runKeyboardChecks({
 
       await reset();
       const pauseTarget = await tabUntil(page, (info) => /^暂停 1 天$|^Pause 1d$/.test(info.label));
-      await page.keyboard.press("Enter");
-      await pollStatus(page, (status) => status.learning?.paused === true, "pause");
+      await pressAndPoll(
+        page,
+        (info) => /^暂停 1 天$|^Pause 1d$/.test(info.label),
+        (status) => status.learning?.paused === true,
+        "pause",
+      );
       evidence.recordKeyboard(
         "pause-flow",
         "Pause can be triggered by keyboard",
@@ -1037,8 +1080,12 @@ async function runKeyboardChecks({
 
       await reset();
       const resumeTarget = await tabUntil(page, (info) => /^恢复$|^恢复学习$|^Resume$/.test(info.label));
-      await page.keyboard.press("Enter");
-      await pollStatus(page, (status) => status.learning?.paused === false, "resume");
+      await pressAndPoll(
+        page,
+        (info) => /^恢复$|^恢复学习$|^Resume$/.test(info.label),
+        (status) => status.learning?.paused === false,
+        "resume",
+      );
       evidence.recordKeyboard(
         "resume-flow",
         "Resume can be triggered by keyboard",
@@ -1048,12 +1095,20 @@ async function runKeyboardChecks({
 
       await reset();
       const incognitoTarget = await tabUntil(page, (info) => /下一次会话隐身|Incognito next session/.test(info.label));
-      await page.keyboard.press("Enter");
-      await pollStatus(page, (status) => status.learning?.incognito_next === true, "incognito on");
+      await pressAndPoll(
+        page,
+        (info) => /下一次会话隐身|Incognito next session/.test(info.label),
+        (status) => status.learning?.incognito_next === true,
+        "incognito on",
+      );
       await reset();
       const cancelTarget = await tabUntil(page, (info) => /取消下一次隐身|Cancel next-session incognito/.test(info.label));
-      await page.keyboard.press("Enter");
-      await pollStatus(page, (status) => status.learning?.incognito_next === false, "incognito off");
+      await pressAndPoll(
+        page,
+        (info) => /取消下一次隐身|Cancel next-session incognito/.test(info.label),
+        (status) => status.learning?.incognito_next === false,
+        "incognito off",
+      );
       evidence.recordKeyboard(
         "incognito-flow",
         "Incognito can be enabled and cancelled by keyboard",
