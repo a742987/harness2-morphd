@@ -422,8 +422,14 @@ function startPolling(): void {
         return;
       }
       await api(info, "GET", "/api/status");
+      const previousOrigin = server ? localOrigin(server.base_url) : null;
       server = info;
       tray?.updateInfo(info);
+      // The engine restart picks a new random port and bootstrap token. Without a
+      // navigation the renderer stays on the dead origin and shows "disconnected".
+      if (mainWindow && localOrigin(info.base_url) !== previousOrigin) {
+        void mainWindow.loadURL(info.url);
+      }
     } catch {
       // A dead or hijacked server must not leave an orphan window/tray. Verify once more
       // through process liveness before exiting.
@@ -466,20 +472,28 @@ async function boot(): Promise<void> {
     return;
   }
   server = info;
-  createWindow(info);
   let trayEnabled = true;
   let badgeEnabled = false;
   try {
     const settings = (await api(info, "GET", "/api/settings")) as {
-      cadence?: { tray_enabled?: boolean; close_window?: string; suggestion_badge?: boolean };
+      cadence?: {
+        tray_enabled?: boolean;
+        close_window?: string;
+        suggestion_badge?: boolean;
+        start_minimized?: boolean;
+      };
     };
     trayEnabled = settings.cadence?.tray_enabled !== false;
     closeToTray = settings.cadence?.close_window !== "exit";
     badgeEnabled = settings.cadence?.suggestion_badge === true;
+    // Read before the window is created: createWindow's ready-to-show handler decides
+    // whether to show it, so setting this afterwards had no effect.
+    startMinimized = settings.cadence?.start_minimized === true;
   } catch {
     trayEnabled = true;
     closeToTray = true;
   }
+  createWindow(info);
   if (mode !== "config" && trayEnabled) {
     tray = new TrayController(
       info,
@@ -510,11 +524,18 @@ async function boot(): Promise<void> {
       // itself is owned by consumer/web; the shell only sets this flag.
       tray = null;
       if (mainWindow) {
-        mainWindow.webContents.once("did-finish-load", () => {
+        const markDegraded = () => {
           void mainWindow?.webContents.executeJavaScript(
             "document.documentElement.dataset.noTray = '1'",
           );
-        });
+        };
+        // The settings fetch runs before this point; the page may already have finished
+        // loading, in which case a once("did-finish-load") listener would never fire.
+        if (mainWindow.webContents.isLoading()) {
+          mainWindow.webContents.once("did-finish-load", markDegraded);
+        } else {
+          markDegraded();
+        }
       }
     }
   }

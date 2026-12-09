@@ -1,7 +1,7 @@
 {
   "name": "harness2-morphd-workspace",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Local-first agent harness improvement for Windows 10/11 x64",
   "scripts": {
     "web:install": "npm --prefix consumer/web install",

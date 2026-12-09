@@ -10,7 +10,7 @@ from .. import store as engine_store
 from .attention import AttentionManager
 from .budget import ConsumerBudget
 from .errors import ConsumerError
-from .hosts import HostManager
+from .hosts import HostManager, _decode_harness_text
 from .policy import check_candidate
 from .settings import ProjectManager, SettingsManager, effective_settings
 from .snapshots import SnapshotManager, tree_digest
@@ -299,7 +299,12 @@ class CandidateManager:
             target = self.hosts.target_for(candidate["host"], rel, project_root=candidate.get("project"))
             if not target.is_file():
                 continue
-            current = engine_store.sha256_text(target.read_text(encoding="utf-8", errors="replace"))
+            current = engine_store.sha256_text(_decode_harness_text(target.read_bytes()))
+            if current != expected:
+                # Legacy candidates stored the utf-8/replace + universal-newline hash.
+                current = engine_store.sha256_text(
+                    target.read_text(encoding="utf-8", errors="replace")
+                )
             if current != expected:
                 raise ConsumerError(
                     "APPLY_CONFLICT",
@@ -457,6 +462,9 @@ class CandidateManager:
     def observe_session(self, session: dict) -> list[dict]:
         """Update every open trial for matching host/project after a session ends."""
         results = []
+        # Compute once per session, not once per open candidate (the old call sat inside
+        # the loop and re-read every candidate file each time -> O(N²) at session end).
+        feedback_counts = self._session_feedback_counts()
         for candidate in self.list(state="applied") + self.list(state="trial"):
             if candidate.get("host") != session.get("host"):
                 continue
@@ -474,7 +482,7 @@ class CandidateManager:
                     # C.4.4 trial metric list: per-session user_feedback (negative feedback
                     # recorded against candidates produced by that session).
                     "user_feedback": int(
-                        self._session_feedback_counts().get(str(session.get("id")), 0)
+                        feedback_counts.get(str(session.get("id")), 0)
                     ),
                 }
             )

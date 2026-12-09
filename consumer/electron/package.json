@@ -1,6 +1,6 @@
 {
   "name": "@harness2-morphd/desktop",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "harness2-morphd desktop shell for Windows 10/11 x64",
   "license": "Apache-2.0",
   "type": "module",

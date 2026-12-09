@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-from . import _upstream, approvals, evaluation, store
+from . import _upstream, approvals, evaluation, store, winproc
 from .config import Settings
 
 
@@ -209,7 +209,8 @@ def verify_dsh(adapter, target_home: Path, profile: str) -> dict:
     import subprocess
 
     proc = subprocess.run(
-        [binary, "--profile", profile, "--dump-config"],
+        # npm-installed dsh is a .cmd shim; CreateProcess cannot start it directly.
+        winproc.command_line(binary, ["--profile", profile, "--dump-config"]),
         cwd=target_home,
         env=env,
         capture_output=True,

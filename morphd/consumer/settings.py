@@ -389,10 +389,12 @@ class SettingsManager:
             return deep_merge(DEFAULT_SETTINGS, {})
 
     def save(self, payload: dict) -> dict:
-        current = self.load()
-        merged = deep_merge(current, payload)
-        validated = validate_settings(merged)
+        # Hold the lock across read-merge-write: two concurrent PUTs otherwise both read
+        # the same snapshot and the later write silently drops the earlier change.
         with self.store.lock("settings"):
+            current = self.load()
+            merged = deep_merge(current, payload)
+            validated = validate_settings(merged)
             self.store.write_json(self.store.config_path, validated)
         self.store.append_log("settings_updated", keys=sorted(payload))
         return validated
@@ -430,28 +432,35 @@ class ProjectManager:
             return validate_project(payload, root=root)
         if not create:
             return validate_project({**DEFAULT_PROJECT, "id": pid, "root": str(root)}, root=root)
-        payload = validate_project(
-            {
-                **DEFAULT_PROJECT,
-                "id": pid,
-                "root": str(root),
-                "created_at": engine_store.utc_now(),
-                "updated_at": engine_store.utc_now(),
-            },
-            root=root,
-        )
-        self.store.write_record("projects", pid, payload)
+        with self.store.lock("projects"):
+            # Re-read under the lock: another process may have created (and edited) the
+            # project between the optimistic read above and this write.
+            payload = self.store.read_record("projects", pid)
+            if isinstance(payload, dict):
+                return validate_project(payload, root=root)
+            payload = validate_project(
+                {
+                    **DEFAULT_PROJECT,
+                    "id": pid,
+                    "root": str(root),
+                    "created_at": engine_store.utc_now(),
+                    "updated_at": engine_store.utc_now(),
+                },
+                root=root,
+            )
+            self.store.write_record("projects", pid, payload)
         return payload
 
     def save(self, project_id: str, payload: dict) -> dict:
-        existing = self.store.read_record("projects", project_id)
-        if not isinstance(existing, dict):
-            raise SettingsError("项目不存在")
-        merged = deep_merge(existing, payload)
-        merged["id"] = project_id
-        merged["updated_at"] = engine_store.utc_now()
-        validated = validate_project(merged)
-        self.store.write_record("projects", project_id, validated)
+        with self.store.lock("projects"):
+            existing = self.store.read_record("projects", project_id)
+            if not isinstance(existing, dict):
+                raise SettingsError("项目不存在")
+            merged = deep_merge(existing, payload)
+            merged["id"] = project_id
+            merged["updated_at"] = engine_store.utc_now()
+            validated = validate_project(merged)
+            self.store.write_record("projects", project_id, validated)
         return validated
 
     def list(self) -> list[dict]:

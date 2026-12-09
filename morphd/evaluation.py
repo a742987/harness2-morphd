@@ -187,6 +187,10 @@ def run_evaluation(
     cand_rows = [row["candidate"] for row in rows if row.get("candidate")]
     if len(cand_rows) != len(base_rows):
         status = "interrupted"
+    # A charge that lands exactly on the limit sets `exceeded` after the final model call;
+    # without this the over-budget run would still report "done" and pass the gate.
+    if status == "done" and bool(guard.snapshot().get("exceeded")):
+        status = "interrupted"
 
     def approve_stats(items):
         allowed = sum(int((r.get("approvals") or {}).get("allowed") or 0) for r in items)
@@ -256,7 +260,12 @@ def verify_report_evidence(report: dict) -> None:
     rows = report.get("rows")
     if not isinstance(rows, list) or not rows:
         raise EvaluationError("evaluation report has no rows to verify against run evidence")
+    if int(report.get("n_tasks") or 0) != len(rows):
+        raise EvaluationError(
+            f"report claims {report.get('n_tasks')!r} tasks but carries {len(rows)} rows"
+        )
     for row in rows:
+        task_ref = row.get("task_ref")
         for side in ("base", "candidate"):
             cell = row.get(side)
             if not isinstance(cell, dict) or cell.get("status") != "done":
@@ -264,18 +273,85 @@ def verify_report_evidence(report: dict) -> None:
             run_dir = cell.get("run_dir")
             if not run_dir:
                 raise EvaluationError(
-                    f"done cell in row {row.get('task_ref')!r} ({side}) carries no run_dir evidence"
+                    f"done cell in row {task_ref!r} ({side}) carries no run_dir evidence"
                 )
             metrics_path = Path(run_dir) / "metrics.json"
-            if not metrics_path.is_file():
+            meta_path = Path(run_dir) / "meta.json"
+            if not metrics_path.is_file() or not meta_path.is_file():
                 raise EvaluationError(
-                    f"run evidence for row {row.get('task_ref')!r} ({side}) is missing: {metrics_path}"
+                    f"run evidence for row {task_ref!r} ({side}) is missing: {run_dir}"
+                )
+            meta = store.read_json(meta_path) or {}
+            if meta.get("task_ref") not in (None, task_ref):
+                raise EvaluationError(
+                    f"run evidence at {run_dir} belongs to task {meta.get('task_ref')!r}, "
+                    f"not {task_ref!r}"
                 )
             stored = store.read_json(metrics_path) or {}
-            if "achieved" in stored and bool(cell.get("achieved")) != bool(stored.get("achieved")):
-                raise EvaluationError(
-                    f"run evidence disagrees with the report for row {row.get('task_ref')!r} ({side})"
-                )
+            # Use the same coercion as _read_run(): delivered is a bool, counters are
+            # ints with 0 defaults, bucket falls back to "unavailable". Comparing the raw
+            # metrics value flagged a legitimate None delivered as a mismatch.
+            expected_values = {
+                "achieved": stored.get("achieved") if "achieved" in stored else None,
+                "delivered": bool(stored.get("delivered")) if "delivered" in stored else None,
+                "convergence_turns": stored.get("convergence_turns"),
+                "correction_messages": int(stored.get("correction_messages") or 0),
+                "tool_error_loop": bool(stored.get("tool_error_loop")),
+                "turns": int(stored.get("turns") or 0),
+                "bucket": stored.get("bucket") or "unavailable",
+            }
+            for key, actual in expected_values.items():
+                if key not in stored and key not in ("correction_messages", "tool_error_loop", "turns", "bucket"):
+                    continue
+                reported = cell.get(key)
+                if isinstance(actual, float) or isinstance(reported, float):
+                    if reported is None or actual is None or abs(float(reported) - float(actual)) > 1e-6:
+                        raise EvaluationError(
+                            f"run evidence disagrees with the report for row {task_ref!r} "
+                            f"({side}, {key})"
+                        )
+                elif reported != actual:
+                    raise EvaluationError(
+                        f"run evidence disagrees with the report for row {task_ref!r} "
+                        f"({side}, {key})"
+                    )
+    if report.get("status") == "done":
+        base_rows = [row.get("base") or {} for row in rows]
+        cand_rows = [row.get("candidate") or {} for row in rows]
+        if len(cand_rows) != len(base_rows) or any(
+            not isinstance(row.get("candidate"), dict) for row in rows
+        ):
+            raise EvaluationError("done evaluation report is missing paired candidate rows")
+        reported_deltas = report.get("deltas") or {}
+        for key in (
+            "achieved",
+            "delivered",
+            "convergence_cost",
+            "correction_messages",
+            "tool_error_loop_int",
+            "turns",
+        ):
+            computed = metrics.paired_delta(base_rows, cand_rows, key)
+            reported = reported_deltas.get(key)
+            if not isinstance(reported, dict):
+                raise EvaluationError(f"done evaluation report is missing the {key!r} delta")
+            for field in ("n", "base", "candidate", "delta", "ci95"):
+                expected = computed.get(field)
+                actual = reported.get(field)
+                if isinstance(expected, list) or isinstance(actual, list):
+                    if expected != actual:
+                        raise EvaluationError(
+                            f"reported {key!r} {field} does not match the run rows"
+                        )
+                elif isinstance(expected, float) or isinstance(actual, float):
+                    if expected is None or actual is None or abs(float(expected) - float(actual)) > 1e-6:
+                        raise EvaluationError(
+                            f"reported {key!r} {field} does not match the run rows"
+                        )
+                elif expected != actual:
+                    raise EvaluationError(
+                        f"reported {key!r} {field} does not match the run rows"
+                    )
 
 
 def check_gate(report: dict, *, phase: str = "m1", min_tasks: int | None = None) -> dict:
@@ -283,6 +359,8 @@ def check_gate(report: dict, *, phase: str = "m1", min_tasks: int | None = None)
     warnings: list[str] = []
     if report.get("status") != "done":
         failures.append(f"evaluation status is {report.get('status')!r}, not done")
+    if bool((report.get("budget") or {}).get("exceeded")):
+        failures.append("evaluation budget was exceeded; the run cannot be promoted")
     n = int(report.get("n_tasks") or 0)
     phase = phase.lower()
     if phase not in ("m1", "m2"):

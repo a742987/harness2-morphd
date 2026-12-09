@@ -11,6 +11,7 @@ from .. import config as engine_config
 from .. import sanitize
 from .. import store as engine_store
 from . import API_VERSION
+from .budget import invalidate_events_cache
 from .errors import ConsumerError
 from .hosts import HostManager
 from .keychain import KeyVault
@@ -188,8 +189,18 @@ def export_bundle(store: ConsumerStore) -> dict:
 
 
 def write_export(store: ConsumerStore) -> Path:
-    out = store.home / "exports" / f"morphd-export-{engine_store.utc_stamp()}.json"
+    exports = store.home / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+    out = exports / f"morphd-export-{engine_store.utc_stamp()}.json"
     engine_store.atomic_write_text(out, json.dumps(export_bundle(store), indent=2, ensure_ascii=False))
+    # Exports contain full session/job data. Keep the recent ones for the download links
+    # but do not let repeated clicks grow the data directory without bound.
+    stale = sorted(exports.glob("morphd-export-*.json"), key=lambda path: path.name, reverse=True)
+    for path in stale[20:]:
+        try:
+            path.unlink()
+        except OSError:
+            pass
     return out
 
 
@@ -416,37 +427,54 @@ def _purge_derived(
     purged = 0
     cache_root = store.home / "runtime" / "cache" / "proposals"
     if cache_root.is_dir():
-        for meta_path in sorted(cache_root.glob("*/meta.json")):
-            meta = engine_store.read_json(meta_path)
+        for entry in sorted(cache_root.iterdir()):
+            if not entry.is_dir():
+                continue
+            meta = engine_store.read_json(entry / "meta.json")
             if not isinstance(meta, dict):
+                # Interrupted proposals have no meta.json yet; the round journal now
+                # carries the same identity context so they are still attributable.
+                journal = engine_store.read_json(entry / "rounds" / "journal.json")
+                meta = journal.get("cache_context") if isinstance(journal, dict) else None
+            if not isinstance(meta, dict):
+                if all_refs:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    purged += 1
                 continue
             if (
-                str(meta.get("session_id") or "") in session_ids
+                all_refs
+                or str(meta.get("session_id") or "") in session_ids
                 or str(meta.get("job_id") or "") in job_ids
                 or str(meta.get("project_id") or "") in project_ids
             ):
-                shutil.rmtree(meta_path.parent, ignore_errors=True)
+                shutil.rmtree(entry, ignore_errors=True)
                 purged += 1
     scrubbed = 0
     journal = store.budget_journal
     if journal.is_file() and (all_refs or session_ids or job_ids or project_ids):
-        events = engine_store.read_jsonl(journal)
-        changed = False
-        for event in events:
-            if all_refs or (
-                str(event.get("session_id") or "") in session_ids
-                or str(event.get("job_id") or "") in job_ids
-                or str(event.get("project_id") or "") in project_ids
-            ):
-                for key in ("session_id", "job_id", "project_id"):
-                    if key in event:
-                        event.pop(key, None)
-                changed = True
-                scrubbed += 1
-        if changed:
-            with store.lock("budget"):
+        # Read-modify-write under the same process/file lock every append uses. Reading
+        # outside the lock let a concurrent reserve/charge append land between the read
+        # and the rewrite, silently erasing that spend from the hard-limit ledger.
+        with store.lock("budget"):
+            events = engine_store.read_jsonl(journal)
+            changed = False
+            for event in events:
+                if all_refs or (
+                    str(event.get("session_id") or "") in session_ids
+                    or str(event.get("job_id") or "") in job_ids
+                    or str(event.get("project_id") or "") in project_ids
+                ):
+                    for key in ("session_id", "job_id", "project_id"):
+                        if key in event:
+                            event.pop(key, None)
+                    changed = True
+                    scrubbed += 1
+            if changed:
                 text = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events)
                 engine_store.atomic_write_text(journal, text)
+                # The in-memory parse cache is keyed on size/mtime, but a same-size rewrite
+                # within one filesystem tick could otherwise keep the pre-scrub rows.
+                invalidate_events_cache(journal)
     return purged, scrubbed
 
 
@@ -546,6 +574,7 @@ def delete_scope(
         removed["cache"], removed["journal"] = _purge_derived(
             store, session_ids=session_ids, job_ids=job_ids, project_ids=project_ids
         )
+    store.invalidate_metadata_caches()
     store.append_log("privacy_delete", scope=scope, removed=removed)
     return removed
 
@@ -616,6 +645,7 @@ def retention_sweep(store: ConsumerStore, *, now: datetime | None = None) -> dic
     removed["cache"], removed["journal"] = _purge_derived(
         store, session_ids=deleted_session_ids, job_ids=deleted_job_ids
     )
+    store.invalidate_metadata_caches()
     return removed
 
 

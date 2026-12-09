@@ -15,7 +15,7 @@ import { homedir, release } from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
 
-const VERSION = "0.6.0";
+const VERSION = "0.6.1";
 const MIN_NODE = 20;
 const PLATFORM_PACKAGE = "@harness2-morphd/win32-x64";
 const require = createRequire(import.meta.url);

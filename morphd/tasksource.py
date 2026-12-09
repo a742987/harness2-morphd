@@ -14,6 +14,8 @@ from . import contract, sanitize, store
 SESSION_FILE_RE = re.compile(r"^session(?:\.v(\d+))?\.jsonl(\.zstd)?$")
 FAILURE_REASONS = {"error", "blocked", "max-tokens", "aborted"}
 IGNORED_REASONS = {"interrupted", "forked", "completed"}
+MAX_SESSION_FILE_BYTES = 64 * 1024 * 1024
+MAX_SESSION_TEXT_BYTES = 128 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -91,7 +93,19 @@ def _decompress(data: bytes) -> bytes:
         ) from exc
     try:
         with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
-            return reader.read()
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = reader.read(min(1024 * 1024, MAX_SESSION_TEXT_BYTES + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_SESSION_TEXT_BYTES:
+                    raise SessionReadError("session log exceeds the local size limit")
+                chunks.append(chunk)
+            return b"".join(chunks)
+    except SessionReadError:
+        raise
     except Exception as exc:
         raise SessionReadError(f"cannot decompress session log: {exc}") from exc
 
@@ -119,7 +133,12 @@ def _canonical_session_files(root: Path) -> list[Path]:
 
 
 def _parse_rows(path: Path) -> tuple[dict, list[dict]]:
-    raw = path.read_bytes()
+    try:
+        if path.stat().st_size > MAX_SESSION_FILE_BYTES:
+            raise SessionReadError("session log exceeds the local size limit")
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise SessionReadError(f"cannot read session log: {exc}") from exc
     if path.suffix == ".zstd":
         raw = _decompress(raw)
     text = raw.decode("utf-8", errors="replace").replace("\x00", "")
@@ -211,6 +230,8 @@ def _tool_error_loops(events: list[dict]) -> int:
     previous: tuple[str, str] | None = None
     for event in events:
         data = event.get("data") or {}
+        if not isinstance(data, dict):
+            continue
         if event.get("type") == "tool/call":
             call_id = str(data.get("callId") or "")
             if call_id:
@@ -219,6 +240,8 @@ def _tool_error_loops(events: list[dict]) -> int:
         if event.get("type") != "tool/result":
             continue
         message = data.get("message") or {}
+        if not isinstance(message, dict):
+            continue
         tool = calls.get(str(message.get("toolCallId") or message.get("callId") or ""), "")
         if not message.get("isError"):
             previous = None

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from morphd.consumer import APP_VERSION
 from morphd.consumer import store as store_module
 from morphd.consumer.errors import ConsumerError
 from morphd.consumer.privacy import (
@@ -408,7 +409,7 @@ def test_diagnostics_shape_versions_no_home_no_keys_no_misreport(home):
     diag = service.diagnostics()
     assert "home" not in diag
     versions = diag["versions"]
-    assert versions["app"] == "0.6.0"
+    assert versions["app"] == APP_VERSION
     assert versions["api"] == 1
     assert versions["config"] == 1
     assert isinstance(versions["hosts"], str) and "dsh" in versions["hosts"]

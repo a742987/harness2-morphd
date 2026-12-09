@@ -383,14 +383,19 @@ def assert_no_leaks(
             if not path.is_file() or path.is_symlink():
                 continue
             try:
-                if path.stat().st_size > 1_000_000:
-                    continue
-                data = path.read_bytes()
+                with open(path, "rb") as fh:
+                    # 4 MB matches the largest file sanitize itself decodes; a larger file
+                    # is scanned from its prefix rather than skipped wholesale.
+                    data = fh.read(4_000_001)
             except OSError:
                 continue
-            if b"\x00" in data[:4096]:
+            if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                # PowerShell 5.1 writes UTF-16 by default; NUL bytes must not hide it.
+                text = data.decode("utf-16", errors="replace")
+            elif b"\x00" in data[:4096]:
                 continue
-            text = data.decode("utf-8", errors="replace")
+            else:
+                text = data.decode("utf-8", errors="replace")
             leaked = sanitize.scan_forbidden_terms(text, terms)
             if leaked:
                 problems.append(

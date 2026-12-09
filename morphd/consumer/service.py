@@ -692,6 +692,7 @@ class ConsumerService:
             except OSError:
                 pass
         self.attention.update(weekly={}, feedback={}, alerts={}, last_digest=None)
+        self.store.invalidate_metadata_caches()
         self.store.append_log("reset_learning", removed=removed)
         return {"ok": True, **removed, "snapshots_kept": True}
 

@@ -68,12 +68,35 @@ JSON_NUMBER_MIN_SIG_DIGITS = 6
 
 
 def _significant_digits(value) -> int:
-    """Digits carried by a number rendered in plain notation, leading zeros ignored."""
+    """Digits carried by a number rendered in plain notation, leading/trailing zeros ignored.
+
+    Round values such as 100000 carry one significant digit, not six; counting the
+    trailing zeros made ordinary round answers high-signal leak terms.
+    """
     try:
         dec = decimal.Decimal(str(abs(value)))
     except (decimal.InvalidOperation, ValueError):
         return 0
-    return len(re.sub(r"\D", "", format(dec, "f")).lstrip("0"))
+    return len(re.sub(r"\D", "", format(dec, "f")).lstrip("0").rstrip("0"))
+
+
+def _json_high_signal_terms(value) -> list[str]:
+    if isinstance(value, dict):
+        terms: list[str] = []
+        for item in value.values():
+            terms.extend(_json_high_signal_terms(item))
+        return terms
+    if isinstance(value, list):
+        terms = []
+        for item in value:
+            terms.extend(_json_high_signal_terms(item))
+        return terms
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [stripped] if len(stripped) >= JSON_STRING_MIN_CHARS else []
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return [str(value)] if _significant_digits(value) >= JSON_NUMBER_MIN_SIG_DIGITS else []
+    return []
 
 
 def _high_signal_json_value(value) -> bool:
@@ -84,6 +107,8 @@ def _high_signal_json_value(value) -> bool:
         return len(value.strip()) >= JSON_STRING_MIN_CHARS
     if isinstance(value, (int, float)):
         return _significant_digits(value) >= JSON_NUMBER_MIN_SIG_DIGITS
+    if isinstance(value, (dict, list)):
+        return bool(_json_high_signal_terms(value))
     return False
 
 
@@ -251,6 +276,10 @@ class TaskContract:
                     rendered = val.strip() if isinstance(val, str) else store.canonical_json(val)
                     if rendered:
                         terms.append(rendered)
+                    # A nested answer must also expose its individual high-signal leaves,
+                    # or a leak scan for the whole JSON document misses the password/token
+                    # string copied on its own.
+                    terms.extend(_json_high_signal_terms(val))
         return sorted(set(terms))
 
     def max_turns(self) -> int:

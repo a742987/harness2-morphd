@@ -303,7 +303,10 @@ class BYOKProposer:
     def _journal_write(self, key: str, payload: dict) -> None:
         directory = self._journal_dir(key)
         directory.mkdir(parents=True, exist_ok=True)
-        engine_store.atomic_write_json(directory / "journal.json", payload)
+        context = self.cache_context if isinstance(self.cache_context, dict) else {}
+        engine_store.atomic_write_json(
+            directory / "journal.json", {**payload, "cache_context": dict(context)}
+        )
 
     def _journal_clear(self, key: str) -> None:
         directory = self._journal_dir(key)

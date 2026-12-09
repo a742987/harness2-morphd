@@ -178,10 +178,14 @@ class BudgetGuard:
     def _append(self, payload: dict) -> None:
         if self.journal is None:
             return
-        store.append_jsonl(
-            Path(self.journal),
-            {"at": store.utc_now(), **payload, "pricing": self.pricing_snapshot},
-        )
+        journal = Path(self.journal)
+        # The in-process lock does not cover a second engine process appending to the same
+        # journal (shared --budget-shared run). Serialize the append on disk as well.
+        with store.file_lock(journal.with_name(journal.name + ".lock")):
+            store.append_jsonl(
+                journal,
+                {"at": store.utc_now(), **payload, "pricing": self.pricing_snapshot},
+            )
 
     def _stop(self, reason: str) -> None:
         self.exceeded = True

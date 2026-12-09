@@ -50,7 +50,7 @@ interface AppValue {
   onboarding: boolean;
   dismissOnboarding: () => void;
   refreshAll: (quiet?: boolean) => Promise<void>;
-  refreshData: () => Promise<void>;
+  refreshData: () => Promise<boolean>;
   saveSettings: (patch: Partial<Settings>) => Promise<Settings | null>;
   resetSettings: () => Promise<void>;
   toast: (kind: Toast["kind"], zh: string, en: string) => void;
@@ -115,6 +115,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const dismissed = useRef(false);
   const candidateStates = useRef<Map<string, string>>(new Map());
   const candidatesPrimed = useRef(false);
+  const requestSeq = useRef(0);
 
   const toast = useCallback((kind: Toast["kind"], zh: string, en: string) => {
     const id = ++toastId.current;
@@ -149,8 +150,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const refreshStatus = useCallback(async () => {
+    const seq = ++requestSeq.current;
     try {
       const next = await api.status();
+      if (seq !== requestSeq.current) return next;
       setStatus(next);
       setConnected(true);
       return next;
@@ -161,6 +164,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [handleError]);
 
   const refreshData = useCallback(async () => {
+    const seq = ++requestSeq.current;
     try {
       // Promise.allSettled: one flaky endpoint must not discard the whole refresh (and
       // nag with a toast) — adopt the parts that succeeded, keep current state otherwise.
@@ -198,37 +202,40 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const nextBudget = budgetResult.status === "fulfilled" ? budgetResult.value : null;
       const nextDiagnostics = diagnosticsResult.status === "fulfilled" ? diagnosticsResult.value : null;
       const nextProjects = projectsResult.status === "fulfilled" ? projectsResult.value : null;
-      const previousStates = candidateStates.current;
-      const nextStates = new Map<string, string>();
-      for (const candidate of nextCandidates ?? []) {
-        const state = String(candidate.state);
-        nextStates.set(candidate.id, state);
-        if (!candidate.automatic) continue;
-        const previous = previousStates.get(candidate.id);
-        const isNew = previous === undefined;
-        if (!candidatesPrimed.current) continue;
-        if (
-          (isNew || previous === "needs_apply") &&
-          (state === "applied" || state === "trial")
-        ) {
-          toast(
-            "ok",
-            `已自动应用：${candidate.summary}`,
-            `Auto-applied: ${candidate.summary}`,
-          );
-        } else if (
-          state === "reverted" &&
-          (isNew || previous === "applied" || previous === "trial")
-        ) {
-          toast(
-            "warn",
-            "试用期出现回归信号，已自动回滚",
-            "A regression was detected during the trial; the change was rolled back",
-          );
+      if (seq !== requestSeq.current) return false;
+      if (nextCandidates) {
+        const previousStates = candidateStates.current;
+        const nextStates = new Map<string, string>();
+        for (const candidate of nextCandidates) {
+          const state = String(candidate.state);
+          nextStates.set(candidate.id, state);
+          if (!candidate.automatic) continue;
+          const previous = previousStates.get(candidate.id);
+          const isNew = previous === undefined;
+          if (!candidatesPrimed.current) continue;
+          if (
+            (isNew || previous === "needs_apply") &&
+            (state === "applied" || state === "trial")
+          ) {
+            toast(
+              "ok",
+              `已自动应用：${candidate.summary}`,
+              `Auto-applied: ${candidate.summary}`,
+            );
+          } else if (
+            state === "reverted" &&
+            (isNew || previous === "applied" || previous === "trial")
+          ) {
+            toast(
+              "warn",
+              "试用期出现回归信号，已自动回滚",
+              "A regression was detected during the trial; the change was rolled back",
+            );
+          }
         }
+        candidateStates.current = nextStates;
+        candidatesPrimed.current = true;
       }
-      candidateStates.current = nextStates;
-      candidatesPrimed.current = true;
       setStatus(nextStatus);
       if (nextSettings) setSettings(nextSettings);
       if (nextProviders) setProviders(nextProviders);
@@ -246,8 +253,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
           nextHosts.filter((h) => h.installed || h.compatible).length === 0 ||
           nextProviders.providers.length === 0 ||
           !nextSettings.models.proposer;
-        setOnboarding(missing);
+        // Only auto-open, never auto-close: saving a provider mid-wizard made `missing`
+        // false and unmounted the remaining budget/privacy steps. The wizard closes via
+        // dismissOnboarding()/finish.
+        if (missing) setOnboarding(true);
       }
+      return true;
     } catch (error) {
       const apiError = handleError(error);
       if (apiError && (apiError.code === "AUTH_REQUIRED" || apiError.code === "DISCONNECTED")) {
@@ -255,20 +266,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
       } else if (apiError) {
         toast("warn", apiError.message, apiError.message);
       }
+      return false;
     }
   }, [handleError, toast]);
 
   const refreshAll = useCallback(
     async (quiet = false) => {
       try {
-        const nextStatus = await refreshStatus();
-        if (!nextStatus && !quiet) setConnected(false);
-        if (nextStatus) await refreshData();
+        // refreshData already requests /api/status; the old extra refreshStatus call
+        // doubled that request on every 32s refresh and visibility change.
+        const ok = await refreshData();
+        if (!quiet) setConnected(ok !== false);
       } catch {
         /* handled */
       }
     },
-    [refreshData, refreshStatus],
+    [refreshData],
   );
 
   useEffect(() => {
@@ -319,8 +332,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const saveSettings = useCallback(
     async (patch: Partial<Settings>) => {
+      requestSeq.current += 1;
       try {
         const saved = await api.saveSettings(patch);
+        // Invalidate any poll that read the server before this write landed.
+        requestSeq.current += 1;
         setSettings(saved);
         setStatus((current) => (current ? { ...current, learning: { ...current.learning, enabled: saved.enabled } } : current));
         return saved;
@@ -336,8 +352,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const resetSettings = useCallback(async () => {
+    requestSeq.current += 1;
     try {
       const saved = await api.resetSettings();
+      requestSeq.current += 1;
       setSettings(saved);
       setStatus((current) => (current ? { ...current, learning: { ...current.learning, enabled: saved.enabled } } : current));
       toast("ok", "设置已重置为默认值", "Settings reset to defaults");

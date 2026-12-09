@@ -26,7 +26,7 @@ function run(args, engine, extraEnv = {}) {
 test("version and help do not need an engine", () => {
   const version = spawnSync(process.execPath, [cli, "--version"], { encoding: "utf8" });
   assert.equal(version.status, 0);
-  assert.match(version.stdout, /^0\.6\.0/);
+  assert.match(version.stdout, /^0\.6\.1/);
   const help = spawnSync(process.execPath, [cli, "help"], { encoding: "utf8" });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /setup/);

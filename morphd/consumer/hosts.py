@@ -75,6 +75,10 @@ _EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat")
 HOST_PACKAGES = {"dsh": "@deepseek-ai/dsh"}
 _REGISTRY_VALUE_NAMES = ("DisplayName", "DisplayVersion", "InstallLocation", "DisplayIcon")
 _REGISTRY_MAX_SUBKEYS = 10_000
+# Auto-discovery runs version probes against installed host binaries. The UI polls
+# /api/hosts with the rest of the dashboard, so a short TTL meant spawning dsh/claude/
+# codex --version every poll. Explicit refresh uses discover(force=True).
+DISCOVERY_CACHE_S = 300.0
 
 
 def _version_tuple(value: str) -> tuple[int, int, int] | None:
@@ -355,9 +359,74 @@ def _registry_entries(
     return entries
 
 
-def _command_line(argv: list[str]) -> list[str]:
+def _command_line(argv: list[str]) -> list[str] | str:
     """Windows .cmd/.bat shims need cmd.exe; direct executables stay direct."""
     return winproc.command_line(argv[0], argv[1:])
+
+
+_BOM_UTF8 = b"\xef\xbb\xbf"
+
+
+def _normalise_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _decode_harness_text(data: bytes) -> str:
+    """Decode a harness file without losing the bytes a later write must preserve.
+
+    UTF-8 is the norm; Windows harness files also legitimately use GBK/cp936. Decoding
+    with ``errors="replace"`` (the old behaviour) turned those bytes into U+FFFD and made
+    the next apply write permanently corrupt the file. Newlines are normalised to LF for
+    hashing/diffing; ``_encode_harness_text`` restores the file's original style on write.
+    """
+    if data.startswith(_BOM_UTF8):
+        return _normalise_newlines(data.decode("utf-8-sig", errors="replace"))
+    try:
+        return _normalise_newlines(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        pass
+    for encoding in ("gb18030", "cp1252"):
+        try:
+            return _normalise_newlines(data.decode(encoding))
+        except UnicodeDecodeError:
+            continue
+    return _normalise_newlines(data.decode("utf-8", errors="replace"))
+
+
+def _encode_harness_text(text: str, original: bytes | None) -> bytes:
+    """Encode edited text the way the existing file was stored (BOM/UTF-8/GB18030)."""
+    if original is None:
+        return text.encode("utf-8")
+    if original.startswith(_BOM_UTF8):
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        return text.encode("utf-8-sig", errors="replace")
+    try:
+        original.decode("utf-8")
+        return text.encode("utf-8", errors="replace")
+    except UnicodeDecodeError:
+        pass
+    try:
+        original.decode("gb18030")
+        return text.encode("gb18030", errors="replace")
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        return text.encode("utf-8", errors="replace")
+
+
+def _preserve_newlines(text: str, original: bytes | None) -> str:
+    if not original:
+        return text
+    crlf = original.count(b"\r\n")
+    lf = original.count(b"\n") - crlf
+    cr = original.count(b"\r") - crlf
+    if crlf >= lf and crlf >= cr and crlf > 0:
+        ending = "\r\n"
+    elif cr > lf and cr > 0:
+        ending = "\r"
+    else:
+        ending = "\n"
+    normalised = text.replace("\r\n", "\n").replace("\r", "\n")
+    return normalised.replace("\n", ending) if ending != "\n" else normalised
 
 
 def _exec_version(executable: str, *, timeout: int = 15) -> tuple[str, str]:
@@ -925,7 +994,7 @@ class HostManager:
             not force
             and kinds is None
             and self._discover_cache is not None
-            and time.monotonic() - self._discover_cache[0] < 30
+            and time.monotonic() - self._discover_cache[0] < DISCOVERY_CACHE_S
         ):
             return copy.deepcopy(self._discover_cache[1])
         selected = list(HOST_BINARIES) if kinds is None else list(kinds)
@@ -1496,11 +1565,17 @@ class HostManager:
         tree: dict[str, str] = {}
         instruction = paths.get(_PROJECT_FILES[kind])
         if instruction and instruction.is_file():
-            tree[_PROJECT_FILES[kind]] = instruction.read_text(encoding="utf-8", errors="replace")
+            try:
+                tree[_PROJECT_FILES[kind]] = _decode_harness_text(instruction.read_bytes())
+            except OSError:
+                pass
         elif include_base:
             base = config.packaged_base_harness(kind) / _PROJECT_FILES[kind]
             if base.is_file():
-                tree[_PROJECT_FILES[kind]] = base.read_text(encoding="utf-8", errors="replace")
+                try:
+                    tree[_PROJECT_FILES[kind]] = _decode_harness_text(base.read_bytes())
+                except OSError:
+                    pass
         for prefix, directory in paths.items():
             if prefix in ("AGENTS.md", "CLAUDE.md") or not directory.is_dir():
                 continue
@@ -1518,7 +1593,7 @@ class HostManager:
                     continue
                 if len(data) > 1_000_000 or b"\x00" in data[:4096]:
                     continue
-                tree[key] = data.decode("utf-8", errors="replace")
+                tree[key] = _decode_harness_text(data)
         return tree
 
     def target_for(self, kind: str, rel: str, *, project_root: str | None = None) -> Path:
@@ -1591,13 +1666,21 @@ class HostManager:
         with critical:
             for rel, text in tree.items():
                 target = self.target_for(kind, rel, project_root=project_root)
+                try:
+                    original = target.read_bytes() if target.is_file() else None
+                except OSError:
+                    original = None
                 expected = str((expected_hashes or {}).get(rel) or "")
                 if expected:
-                    current = (
-                        engine_store.sha256_text(target.read_text(encoding="utf-8", errors="replace"))
-                        if target.is_file()
-                        else engine_store.sha256_text("")
+                    current = engine_store.sha256_text(
+                        _decode_harness_text(original) if original is not None else ""
                     )
+                    if current != expected and original is not None:
+                        # Backward compatibility: candidates created before the GBK-aware
+                        # decoder stored the legacy utf-8/replace + universal-newline hash.
+                        current = engine_store.sha256_text(
+                            _normalise_newlines(original.decode("utf-8", errors="replace"))
+                        )
                     if current != expected:
                         raise ConsumerError(
                             "APPLY_CONFLICT",
@@ -1605,6 +1688,8 @@ class HostManager:
                             "重新读取最新内容后再试；你的改动不会被覆盖。",
                             details={"conflicts": [rel]},
                         )
-                engine_store.atomic_write_text(target, text)
+                engine_store.atomic_write_bytes(
+                    target, _encode_harness_text(_preserve_newlines(text, original), original)
+                )
                 written.append(rel)
         return written

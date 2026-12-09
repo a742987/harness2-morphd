@@ -186,7 +186,7 @@ export function CandidateDetailModal({
 }: {
   candidateId: string;
   onClose: () => void;
-  onChanged: () => Promise<void>;
+  onChanged: () => Promise<unknown>;
 }) {
   const app = useApp();
   const l = useL();

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -478,14 +479,15 @@ def execute(options: RunOptions, settings: config.Settings) -> dict:
         _check_resume_identity(runs_root, ns, adapter, channel, proposer_model)
         _write_resume_identity(runs_root, ns, adapter, channel, proposer_model)
         audit_dir = runs_root / "_audit" / ns
+        warnings: list[str] = []
         try:
             library.expire(
                 library_root,
                 runtime=runtime,
                 current_fingerprint=store.payload_hash(adapter.controlled_variables()),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.append(f"library_expire_failed: {type(exc).__name__}: {exc}")
         prop = _make_proposer(
             adapter.spec.channels["proposer"], audit_dir, guard, price, channel, adapter
         )
@@ -557,7 +559,9 @@ def execute(options: RunOptions, settings: config.Settings) -> dict:
             "controls_hash": store.payload_hash(adapter.controlled_variables()),
             "sweep": sweep,
         }
-        record_path = runs_root / "morphd-runs" / f"{store.utc_stamp()}-{ns}.json"
+        record_path = (
+            runs_root / "morphd-runs" / f"{store.utc_stamp()}-{time.time_ns()}-{ns}.json"
+        )
         store.atomic_write_json(record_path, record)
         try:
             stamped = library.stamp_entries(
@@ -566,10 +570,12 @@ def execute(options: RunOptions, settings: config.Settings) -> dict:
                 fingerprint=store.payload_hash(adapter.controlled_variables()),
                 run_id=ns,
             )
-        except Exception:
+        except Exception as exc:
             stamped = 0
+            warnings.append(f"library_stamp_failed: {type(exc).__name__}: {exc}")
         record["record_path"] = str(record_path)
         record["library_entries_stamped"] = stamped
+        record["warnings"] = warnings
         store.atomic_write_json(record_path, record)
         store.atomic_write_json(
             runs_root / ns / "summary.json",

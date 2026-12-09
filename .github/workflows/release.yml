@@ -59,6 +59,19 @@ jobs:
           if ($cliSource -notmatch 'const VERSION = "([^"]+)"' -or $Matches[1] -ne $version) {
             throw "Version mismatch: packages/cli/src/index.ts does not declare $version."
           }
+          # The published CLI/tray install the platform engine through a pinned
+          # optionalDependency. A version bump that updates package.json files but leaves
+          # this pin behind would publish a launcher still installing the old engine.
+          foreach ($pair in @(
+            @{ Manifest = "packages/cli/package.json"; Dependency = "@harness2-morphd/win32-x64" },
+            @{ Manifest = "packages/tray/package.json"; Dependency = "@harness2-morphd/win32-x64" }
+          )) {
+            $manifestJson = Get-Content -LiteralPath $pair.Manifest -Raw | ConvertFrom-Json
+            $pinned = $manifestJson.optionalDependencies.($pair.Dependency)
+            if ($pinned -ne $version) {
+              throw "Version mismatch: $($pair.Manifest) pins $($pair.Dependency) at $pinned, workspace is $version."
+            }
+          }
 
       - uses: actions/setup-python@v5
         with:
@@ -77,7 +90,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           npm --prefix consumer/web ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm --prefix packages/cli ci
+          npm --prefix packages/cli ci --omit=optional
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm --prefix consumer/electron ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

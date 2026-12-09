@@ -101,6 +101,7 @@ export async function exchange(): Promise<boolean> {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ bootstrap_token: token }),
       credentials: "same-origin",
+      signal: AbortSignal.timeout(15000),
     });
     if (!response.ok) return false;
     const payload = (await response.json()) as { csrf_token?: string };
@@ -124,7 +125,12 @@ export function isConnected(): boolean {
   return connected;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  timeoutMs = 30000,
+): Promise<T> {
   if (!csrfToken) {
     try {
       csrfToken = window.sessionStorage.getItem(CSRF_KEY) || "";
@@ -135,6 +141,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (method !== "GET" && csrfToken) headers["X-Morphd-CSRF"] = csrfToken;
+  // Without an AbortSignal a hung local endpoint stalls Promise.allSettled forever and
+  // every 8s poll piles another unreachable request on top. AbortSignal.timeout also
+  // covers a response that sends headers and then stalls the body.
   let response: Response;
   try {
     response = await fetch(path, {
@@ -143,13 +152,14 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "same-origin",
       cache: "no-store",
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     connected = false;
     throw new ApiError(0, {
       error: {
         code: "DISCONNECTED",
-        message: "本地服务已断开。",
+        message: "本地服务已断开或响应超时。",
         action: "重新打开 harness2-morphd 或重启宿主。",
         details: {},
       },
@@ -200,15 +210,20 @@ export const api = {
     }),
   testProvider: (id: string | null, payload: Record<string, unknown>) =>
     id
-      ? request<ProviderTestResult>("POST", `/api/providers/${encodeURIComponent(id)}/test`, payload)
-      : request<ProviderTestResult>("POST", "/api/providers/test", payload),
+      ? request<ProviderTestResult>(
+          "POST",
+          `/api/providers/${encodeURIComponent(id)}/test`,
+          payload,
+          180000,
+        )
+      : request<ProviderTestResult>("POST", "/api/providers/test", payload, 180000),
   vaultUnlock: (passphrase: string) =>
     request<{ vault_unlocked: boolean }>("POST", "/api/vault/unlock", { passphrase }),
   vaultLock: () => request<{ vault_unlocked: boolean }>("POST", "/api/vault/lock", {}),
   hosts: () => request<HostCandidate[]>("GET", "/api/hosts"),
-  discoverHosts: () => request<HostCandidate[]>("POST", "/api/hosts/discover", {}),
+  discoverHosts: () => request<HostCandidate[]>("POST", "/api/hosts/discover", {}, 120000),
   adaptHost: (payload: Record<string, unknown>) =>
-    request<InstallRecord>("POST", "/api/hosts/adapt", { ...payload, confirm: true }),
+    request<InstallRecord>("POST", "/api/hosts/adapt", { ...payload, confirm: true }, 120000),
   uninstallHost: (host: string) =>
     request<{ ok: boolean }>("POST", "/api/hosts/uninstall", { host, confirm: true }),
   pickFolder: async (kind: string) => {
@@ -217,7 +232,7 @@ export const api = {
       const picked = await bridge(kind);
       return { path: typeof picked === "string" ? picked : "" };
     }
-    return request<{ path: string }>("POST", "/api/hosts/pick-folder", { kind });
+    return request<{ path: string }>("POST", "/api/hosts/pick-folder", { kind }, 120000);
   },
   manualProjects: () =>
     request<{ projects: ManualProject[] }>("GET", "/api/manual-projects"),
@@ -318,9 +333,14 @@ export const api = {
   importBundle: (bundle: Record<string, unknown>, confirm = false) =>
     request<PrivacyImportResponse>("POST", "/api/privacy/import", { bundle, confirm }),
   exportData: () =>
-    request<{ path: string; bundle: Record<string, unknown> }>("GET", "/api/privacy/export"),
-  retention: () => request<Record<string, number>>("POST", "/api/privacy/retention", {}),
-  diagnostics: () => request<Diagnostics>("GET", "/api/diagnostics"),
+    request<{ path: string; bundle: Record<string, unknown> }>(
+      "GET",
+      "/api/privacy/export",
+      undefined,
+      120000,
+    ),
+  retention: () => request<Record<string, number>>("POST", "/api/privacy/retention", {}, 60000),
+  diagnostics: () => request<Diagnostics>("GET", "/api/diagnostics", undefined, 60000),
   projects: () => request<ProjectSettings[]>("GET", "/api/projects"),
   project: (id: string) => request<ProjectSettings>("GET", `/api/projects/${encodeURIComponent(id)}`),
   saveProject: (id: string, payload: Partial<ProjectSettings>) =>

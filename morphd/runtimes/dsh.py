@@ -637,10 +637,11 @@ class DshAdapter(BaseAdapter):
         # Session ids are host-controlled (files/streams under DSH_HOME): never place an
         # unvalidated value in an argv slot (flag smuggling — see runtimes.base.safe_session_id).
         session_id = safe_session_id(session_id)
-        cmd = winproc.command_line(self._binary(), ["--profile", profile_id, "--json"])
+        argv = ["--profile", profile_id, "--json"]
         if session_id:
-            cmd += ["--session-id", session_id]
-        cmd += ["--", prompt]
+            argv += ["--session-id", session_id]
+        argv += ["--", prompt]
+        cmd = winproc.command_line(self._binary(), argv)
         env = dict(os.environ)
         env.update(
             {
@@ -680,11 +681,19 @@ class DshAdapter(BaseAdapter):
         sid = str(header.get("id") or session_from_stream or "")
         cursor_path = run_dir / "events" / "dsh-cursor.json"
         cursor = store.read_json(cursor_path) or {}
-        last_seq = int(cursor.get(sid, -1))
-        new_events = [
-            event for event in events if int(event.get("seq", 0)) > last_seq
-        ]
-        max_seq = max([int(e.get("seq", 0)) for e in events] + [last_seq])
+
+        def _seq(event) -> int:
+            try:
+                return int(event.get("seq", 0))
+            except (AttributeError, TypeError, ValueError):
+                return 0
+
+        try:
+            last_seq = int(cursor.get(sid, -1))
+        except (TypeError, ValueError):
+            last_seq = -1
+        new_events = [event for event in events if _seq(event) > last_seq]
+        max_seq = max([_seq(event) for event in events] + [last_seq])
         store.atomic_write_json(cursor_path, {**cursor, sid: max_seq})
         reason = _turn_reason(new_events)
         kind = str(reason.get("kind") or "")

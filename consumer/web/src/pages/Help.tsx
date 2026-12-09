@@ -259,7 +259,7 @@ export function Help() {
           <div className="stack-sm">
             <span className="small strong">harness2-morphd</span>
             <span className="sub">{l("本地优先的 Agent 工作方式自动优化。", "Local-first automatic improvement of how your agent works.")}</span>
-            <Badge variant="accent">{app.status?.app_version || "0.6.0"}</Badge>
+            <Badge variant="accent">{app.status?.app_version || "0.6.1"}</Badge>
           </div>
           <div className="stack-sm">
             <span className="small strong">{l("视觉", "Visual")}</span>

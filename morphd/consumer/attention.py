@@ -50,66 +50,84 @@ class AttentionManager:
         raw = self.store.read_json(self.store.runtime_state_path, default={})
         return deep_merge(DEFAULT_STATE, raw if isinstance(raw, dict) else {})
 
-    def _save(self, state: dict) -> dict:
+    def _mutate(self, mutator):
+        """Read-modify-write the runtime state under one lock.
+
+        Every mutation used to read outside the lock and write inside it. Two hook/API
+        threads then lost each other's updates: a session-end removal could resurrect an
+        active session (focus mode stuck on) and concurrent weekly claims could exceed
+        the cap. The file lock is not reentrant, so mutators must not call ``_save``.
+        """
         with self.store.lock("state"):
+            state = self.state()
+            value = mutator(state)
             self.store.write_json(self.store.runtime_state_path, state)
-        return state
+        return state if value is None else value
 
     def update(self, **changes) -> dict:
-        state = self.state()
-        state.update(changes)
-        return self._save(state)
+        return self._mutate(lambda state: state.update(changes))
 
     # --- pause / vacation -----------------------------------------------------
     def pause(self, until: str | None, *, now: datetime | None = None) -> dict:
         now = parse_now(now)
-        if not until or until in ("until_resume", "forever"):
-            state = self.state()
-            state["paused_until"] = None
-            state["paused_forever"] = True
-            return self._save(state)
-        durations = {"1h": timedelta(hours=1), "1d": timedelta(days=1), "1w": timedelta(weeks=1)}
-        if until in durations:
-            target = now + durations[until]
-        else:
-            try:
-                target = datetime.fromisoformat(until.replace("Z", "+00:00"))
-            except ValueError:
-                target = now + timedelta(days=1)
-        state = self.state()
-        state["paused_until"] = target.astimezone(timezone.utc).isoformat(timespec="seconds")
-        state["paused_forever"] = False
-        self.store.append_log("learning_paused", until=state["paused_until"])
-        return self._save(state)
+        target: datetime | None = None
+        if until and until not in ("until_resume", "forever"):
+            durations = {"1h": timedelta(hours=1), "1d": timedelta(days=1), "1w": timedelta(weeks=1)}
+            if until in durations:
+                target = now + durations[until]
+            else:
+                try:
+                    target = datetime.fromisoformat(until.replace("Z", "+00:00"))
+                except ValueError:
+                    target = now + timedelta(days=1)
+
+        def mutate(state: dict) -> None:
+            if target is None:
+                state["paused_until"] = None
+                state["paused_forever"] = True
+            else:
+                state["paused_until"] = target.astimezone(timezone.utc).isoformat(timespec="seconds")
+                state["paused_forever"] = False
+
+        state = self._mutate(mutate)
+        self.store.append_log("learning_paused", until=state.get("paused_until"))
+        return state
 
     def resume(self) -> dict:
-        state = self.state()
-        state["paused_until"] = None
-        state["paused_forever"] = False
-        was_vacation = bool(state.get("vacation"))
-        state["last_vacation_skipped"] = int(state.get("vacation_skipped", 0) or 0) if was_vacation else 0
-        state["vacation_skipped"] = 0
-        state["vacation"] = False
-        self.store.append_log("learning_resumed", skipped=state["last_vacation_skipped"])
-        return self._save(state)
-
-    def note_vacation_skip(self) -> int:
-        state = self.state()
-        if not state.get("vacation"):
-            return 0
-        state["vacation_skipped"] = int(state.get("vacation_skipped", 0) or 0) + 1
-        self._save(state)
-        return state["vacation_skipped"]
-
-    def set_vacation(self, active: bool) -> dict:
-        state = self.state()
-        state["vacation"] = bool(active)
-        if active:
-            state["vacation_started"] = parse_now().isoformat(timespec="seconds")
+        def mutate(state: dict) -> None:
             state["paused_until"] = None
             state["paused_forever"] = False
+            was_vacation = bool(state.get("vacation"))
+            state["last_vacation_skipped"] = (
+                int(state.get("vacation_skipped", 0) or 0) if was_vacation else 0
+            )
+            state["vacation_skipped"] = 0
+            state["vacation"] = False
+
+        state = self._mutate(mutate)
+        self.store.append_log("learning_resumed", skipped=state["last_vacation_skipped"])
+        return state
+
+    def note_vacation_skip(self) -> int:
+        def mutate(state: dict) -> int:
+            if not state.get("vacation"):
+                return 0
+            state["vacation_skipped"] = int(state.get("vacation_skipped", 0) or 0) + 1
+            return int(state["vacation_skipped"])
+
+        return int(self._mutate(mutate))
+
+    def set_vacation(self, active: bool) -> dict:
+        def mutate(state: dict) -> None:
+            state["vacation"] = bool(active)
+            if active:
+                state["vacation_started"] = parse_now().isoformat(timespec="seconds")
+                state["paused_until"] = None
+                state["paused_forever"] = False
+
+        state = self._mutate(mutate)
         self.store.append_log("vacation", active=bool(active))
-        return self._save(state)
+        return state
 
     def is_paused(self, *, now: datetime | None = None) -> bool:
         state = self.state()
@@ -128,25 +146,27 @@ class AttentionManager:
 
     # --- incognito / focus ----------------------------------------------------
     def set_incognito(self, active: bool, session_id: str | None = None) -> dict:
-        state = self.state()
-        sessions = list(state.get("incognito_sessions", []))
-        if active:
-            if session_id:
-                if session_id not in sessions:
-                    sessions.append(session_id)
+        def mutate(state: dict) -> None:
+            sessions = list(state.get("incognito_sessions", []))
+            if active:
+                if session_id:
+                    if session_id not in sessions:
+                        sessions.append(session_id)
+                else:
+                    state["incognito_next"] = True
+                    state["incognito_next_at"] = parse_now().isoformat(timespec="seconds")
             else:
-                state["incognito_next"] = True
-                state["incognito_next_at"] = parse_now().isoformat(timespec="seconds")
-        else:
-            if session_id:
-                sessions = [s for s in sessions if s != session_id]
-            else:
-                state["incognito_next"] = False
-                state["incognito_next_at"] = None
-                sessions = []
-        state["incognito_sessions"] = sessions
+                if session_id:
+                    sessions = [s for s in sessions if s != session_id]
+                else:
+                    state["incognito_next"] = False
+                    state["incognito_next_at"] = None
+                    sessions = []
+            state["incognito_sessions"] = sessions
+
+        state = self._mutate(mutate)
         self.store.append_log("incognito", active=bool(active), session_id=session_id)
-        return self._save(state)
+        return state
 
     def is_incognito(self, session_id: str | None = None) -> bool:
         state = self.state()
@@ -157,45 +177,53 @@ class AttentionManager:
         return False
 
     def consume_incognito(self, session_id: str) -> bool:
-        state = self.state()
-        sessions = list(state.get("incognito_sessions", []))
-        if session_id in sessions:
-            sessions.remove(session_id)
-            state["incognito_sessions"] = sessions
+        def mutate(state: dict) -> bool:
+            sessions = list(state.get("incognito_sessions", []))
+            matched = False
+            if session_id in sessions:
+                sessions.remove(session_id)
+                state["incognito_sessions"] = sessions
+                matched = True
+            elif state.get("incognito_next"):
+                state["incognito_next"] = False
+                matched = True
+            if not matched:
+                return False
             done = list(state.get("incognito_done", []))
             if session_id not in done:
                 done.append(session_id)
             state["incognito_done"] = done[-500:]
-            self._save(state)
             return True
-        if state.get("incognito_next"):
-            state["incognito_next"] = False
-            done = list(state.get("incognito_done", []))
-            if session_id not in done:
-                done.append(session_id)
-            state["incognito_done"] = done[-500:]
-            self._save(state)
-            return True
-        return False
+
+        return bool(self._mutate(mutate))
 
     def was_incognito(self, session_id: str) -> bool:
         return session_id in set(self.state().get("incognito_done", []))
 
     def session_started(self, session_id: str, host: str) -> None:
-        state = self.state()
-        active = [item for item in state.get("active_sessions", []) if item.get("session_id") != session_id]
-        active.append(
-            {"session_id": session_id, "host": host, "started_at": parse_now().isoformat(timespec="seconds")}
-        )
-        state["active_sessions"] = active
-        if state.get("incognito_next"):
-            sessions = list(state.get("incognito_sessions", []))
-            if session_id not in sessions:
-                sessions.append(session_id)
-            state["incognito_sessions"] = sessions
-            state["incognito_next"] = False
-            state["incognito_next_at"] = None
-        self._save(state)
+        def mutate(state: dict) -> None:
+            active = [
+                item
+                for item in state.get("active_sessions", [])
+                if item.get("session_id") != session_id
+            ]
+            active.append(
+                {
+                    "session_id": session_id,
+                    "host": host,
+                    "started_at": parse_now().isoformat(timespec="seconds"),
+                }
+            )
+            state["active_sessions"] = active
+            if state.get("incognito_next"):
+                sessions = list(state.get("incognito_sessions", []))
+                if session_id not in sessions:
+                    sessions.append(session_id)
+                state["incognito_sessions"] = sessions
+                state["incognito_next"] = False
+                state["incognito_next_at"] = None
+
+        self._mutate(mutate)
 
     def apply_pending_incognito(self, session_id: str, started_at: str) -> bool:
         """Apply a pre-set "next session incognito" only to sessions that started after it.
@@ -204,38 +232,43 @@ class AttentionManager:
         already running when the user toggled incognito is not retroactively captured (its
         already-recorded content is not re-sent) but the next one is.
         """
-        state = self.state()
-        if not state.get("incognito_next"):
-            return False
-        try:
-            started = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
-            marker = datetime.fromisoformat(str(state.get("incognito_next_at") or ""))
-        except ValueError:
-            return False
-        if started < marker:
-            return False
-        sessions = list(state.get("incognito_sessions", []))
-        if session_id not in sessions:
-            sessions.append(session_id)
-        state["incognito_sessions"] = sessions
-        state["incognito_next"] = False
-        state["incognito_next_at"] = None
-        self._save(state)
-        return True
+        def mutate(state: dict) -> bool:
+            if not state.get("incognito_next"):
+                return False
+            try:
+                started = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
+                marker = datetime.fromisoformat(str(state.get("incognito_next_at") or ""))
+            except ValueError:
+                return False
+            if started < marker:
+                return False
+            sessions = list(state.get("incognito_sessions", []))
+            if session_id not in sessions:
+                sessions.append(session_id)
+            state["incognito_sessions"] = sessions
+            state["incognito_next"] = False
+            state["incognito_next_at"] = None
+            return True
+
+        return bool(self._mutate(mutate))
 
     def session_ended(self, session_id: str) -> None:
-        state = self.state()
-        state["active_sessions"] = [
-            item for item in state.get("active_sessions", []) if item.get("session_id") != session_id
-        ]
-        self._save(state)
+        def mutate(state: dict) -> None:
+            state["active_sessions"] = [
+                item
+                for item in state.get("active_sessions", [])
+                if item.get("session_id") != session_id
+            ]
+
+        self._mutate(mutate)
 
     def clear_host_sessions(self, host: str) -> None:
-        state = self.state()
-        state["active_sessions"] = [
-            item for item in state.get("active_sessions", []) if item.get("host") != host
-        ]
-        self._save(state)
+        def mutate(state: dict) -> None:
+            state["active_sessions"] = [
+                item for item in state.get("active_sessions", []) if item.get("host") != host
+            ]
+
+        self._mutate(mutate)
 
     def is_focus_active(self) -> bool:
         return bool(self.state().get("active_sessions"))
@@ -281,18 +314,20 @@ class AttentionManager:
         return self.weekly_count(self.GLOBAL_WEEK_KEY, now=now)
 
     def _increment_weekly(self, project_id: str, *, now: datetime | None = None) -> int:
-        state = self.state()
         key = self.week_key(parse_now(now))
-        weeks = state.setdefault("weekly", {})
-        week = weeks.setdefault(key, {})
-        week[project_id] = int(week.get(project_id, 0)) + 1
-        if project_id != self.GLOBAL_WEEK_KEY:
-            week[self.GLOBAL_WEEK_KEY] = int(week.get(self.GLOBAL_WEEK_KEY, 0)) + 1
-        # Keep only the current and adjacent week to keep state bounded.
-        for old in sorted(weeks)[:-2]:
-            weeks.pop(old, None)
-        self._save(state)
-        return week[project_id]
+
+        def mutate(state: dict) -> int:
+            weeks = state.setdefault("weekly", {})
+            week = weeks.setdefault(key, {})
+            week[project_id] = int(week.get(project_id, 0)) + 1
+            if project_id != self.GLOBAL_WEEK_KEY:
+                week[self.GLOBAL_WEEK_KEY] = int(week.get(self.GLOBAL_WEEK_KEY, 0)) + 1
+            # Keep only the current and adjacent week to keep state bounded.
+            for old in sorted(weeks)[:-2]:
+                weeks.pop(old, None)
+            return int(week[project_id])
+
+        return int(self._mutate(mutate))
 
     def feedback_stats(self, project_id: str) -> dict:
         return dict(self.state().get("feedback", {}).get(project_id, {}))
@@ -356,67 +391,73 @@ class AttentionManager:
     MUTE_REASONS = ("mute_project", "unmute_project", "unmute_kind")
 
     def record_feedback(self, project_id: str, reason: str, *, candidate_kind: str = "") -> dict:
-        state = self.state()
-        projects = state.setdefault("feedback", {})
-        stats = dict(projects.get(project_id, {}))
-        counts = dict(stats.get("counts", {}))
-        if reason in self.MUTE_REASONS:
-            if reason == "mute_project":
-                # §5.9 "静音项目": indefinite project mute until an explicit unmute.
-                stats["muted"] = True
-            elif reason == "unmute_project":
-                stats["muted"] = False
-            elif reason == "unmute_kind":
-                kinds = [k for k in (stats.get("suppressed_kinds") or []) if k != candidate_kind]
-                stats["suppressed_kinds"] = sorted(kinds)
-        else:
-            counts[reason] = int(counts.get(reason, 0)) + 1
-            if reason == "ignore":
-                stats["consecutive_ignores"] = int(stats.get("consecutive_ignores", 0)) + 1
-            elif reason == "useful":
-                stats["consecutive_ignores"] = 0
-            elif reason == "applied":
-                stats["consecutive_ignores"] = 0
-            if reason == "not_this_kind" and candidate_kind:
-                kinds = set(stats.get("suppressed_kinds", []))
-                kinds.add(candidate_kind)
-                stats["suppressed_kinds"] = sorted(kinds)
-            if reason == "intrusive":
-                stats["quiet_until"] = (parse_now() + timedelta(days=7)).isoformat(
-                    timespec="seconds"
-                )
-        stats["counts"] = counts
-        stats["updated_at"] = parse_now().isoformat(timespec="seconds")
-        if (
-            int(stats.get("consecutive_ignores", 0)) >= 3
-            or self._effective_not_useful(stats, counts) >= 2
-        ):
-            stats["downranked"] = True
-            stats["ask_reason"] = True
-        projects[project_id] = stats
-        state["feedback"] = projects
-        self._save(state)
+        def mutate(state: dict) -> dict:
+            projects = state.setdefault("feedback", {})
+            stats = dict(projects.get(project_id, {}))
+            counts = dict(stats.get("counts", {}))
+            if reason in self.MUTE_REASONS:
+                if reason == "mute_project":
+                    # §5.9 "静音项目": indefinite project mute until an explicit unmute.
+                    stats["muted"] = True
+                elif reason == "unmute_project":
+                    stats["muted"] = False
+                elif reason == "unmute_kind":
+                    kinds = [
+                        k for k in (stats.get("suppressed_kinds") or []) if k != candidate_kind
+                    ]
+                    stats["suppressed_kinds"] = sorted(kinds)
+            else:
+                counts[reason] = int(counts.get(reason, 0)) + 1
+                if reason in ("ignore", "useful", "applied"):
+                    stats["consecutive_ignores"] = (
+                        int(stats.get("consecutive_ignores", 0)) + 1
+                        if reason == "ignore"
+                        else 0
+                    )
+                if reason == "not_this_kind" and candidate_kind:
+                    kinds = set(stats.get("suppressed_kinds", []))
+                    kinds.add(candidate_kind)
+                    stats["suppressed_kinds"] = sorted(kinds)
+                if reason == "intrusive":
+                    stats["quiet_until"] = (parse_now() + timedelta(days=7)).isoformat(
+                        timespec="seconds"
+                    )
+            stats["counts"] = counts
+            stats["updated_at"] = parse_now().isoformat(timespec="seconds")
+            if (
+                int(stats.get("consecutive_ignores", 0)) >= 3
+                or self._effective_not_useful(stats, counts) >= 2
+            ):
+                stats["downranked"] = True
+                stats["ask_reason"] = True
+            projects[project_id] = stats
+            state["feedback"] = projects
+            return stats
+
+        stats = self._mutate(mutate)
         self.store.append_log("feedback", project_id=project_id, reason=reason)
         return stats
 
     def reset_downrank(self, project_id: str, *, clear_quiet: bool = False) -> dict:
-        state = self.state()
-        stats = dict(state.get("feedback", {}).get(project_id, {}))
-        stats["downranked"] = False
-        stats["ask_reason"] = False
-        stats["consecutive_ignores"] = 0
-        # FR-C13 durability: acknowledge every "not useful" seen so far. Without this the
-        # next feedback of any kind re-fired the lifetime `counts.not_useful >= 2` trigger
-        # and silently re-suppressed a project the user just resumed.
-        counts = stats.get("counts") or {}
-        stats["not_useful_acked"] = max(
-            int(stats.get("not_useful_acked", 0) or 0), int(counts.get("not_useful", 0) or 0)
-        )
-        if clear_quiet:
-            stats.pop("quiet_until", None)
-        state.setdefault("feedback", {})[project_id] = stats
-        self._save(state)
-        return stats
+        def mutate(state: dict) -> dict:
+            stats = dict(state.get("feedback", {}).get(project_id, {}))
+            stats["downranked"] = False
+            stats["ask_reason"] = False
+            stats["consecutive_ignores"] = 0
+            # FR-C13 durability: acknowledge every "not useful" seen so far. Without this
+            # the next feedback of any kind re-fired the lifetime `counts.not_useful >= 2`
+            # trigger and silently re-suppressed a project the user just resumed.
+            counts = stats.get("counts") or {}
+            stats["not_useful_acked"] = max(
+                int(stats.get("not_useful_acked", 0) or 0),
+                int(counts.get("not_useful", 0) or 0),
+            )
+            if clear_quiet:
+                stats.pop("quiet_until", None)
+            state.setdefault("feedback", {})[project_id] = stats
+            return stats
+
+        return self._mutate(mutate)
 
     def presentation(self, *, settings: dict, project_id: str, confidence: str = "normal",
                      kind: str = "instruction", now: datetime | None = None) -> dict:
@@ -463,6 +504,9 @@ class AttentionManager:
         return self._increment_weekly(project_id, now=now)
 
     def reset_week(self, project_id: str, *, now: datetime | None = None) -> None:
-        state = self.state()
-        state.setdefault("weekly", {}).setdefault(self.week_key(parse_now(now)), {})[project_id] = 0
-        self._save(state)
+        key = self.week_key(parse_now(now))
+
+        def mutate(state: dict) -> None:
+            state.setdefault("weekly", {}).setdefault(key, {})[project_id] = 0
+
+        self._mutate(mutate)

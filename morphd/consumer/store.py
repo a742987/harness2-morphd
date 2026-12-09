@@ -12,6 +12,7 @@ mode's USB stick cannot store NTFS ACLs).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -143,6 +144,47 @@ def _probe_windows_acl(home: Path) -> dict:
     return {"ok": True, "detail": "NTFS DACL 仅授权当前用户（及系统/管理员）。"}
 
 
+def _tail_jsonl(path: Path, count: int, *, chunk_bytes: int = 64 * 1024, max_bytes: int = 4 * 1024 * 1024) -> list[dict]:
+    """Parse only the last ``count`` JSONL records.
+
+    ``events.jsonl`` may grow to the 100 MB rotation threshold; reading and parsing the
+    whole file on every diagnostics/status refresh was a multi-megabyte I/O spike. Seek
+    from the end in chunks until enough newlines are collected.
+    """
+    records: list[dict] = []
+    try:
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            if size <= 0:
+                return []
+            block = b""
+            position = size
+            while position > 0 and block.count(b"\n") <= count and size - position < max_bytes:
+                read = min(chunk_bytes, position)
+                position -= read
+                fh.seek(position)
+                block = fh.read(read) + block
+    except OSError:
+        return []
+    lines = block.split(b"\n")
+    if position > 0:
+        lines = lines[1:]  # first line may be cut mid-record
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            item = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            records.append(item)
+            if len(records) >= count:
+                break
+    records.reverse()
+    return records
+
+
 class ConsumerStore:
     """Filesystem store rooted at ``~/.morphd`` (or ``MORPHD_HOME``)."""
 
@@ -154,6 +196,7 @@ class ConsumerStore:
         self.runtime_state_path = self.home / "state.json"
         self.budget_journal = self.home / "_budget" / "consumer.jsonl"
         self.last_migration_report: migrations.MigrationReport | None = None
+        self._disk_cache: tuple[float, dict] | None = None
         self.ensure()
 
     def ensure(self) -> None:
@@ -266,6 +309,9 @@ class ConsumerStore:
             except OSError:
                 return 0.0
 
+        cap = None if limit is None else max(0, int(limit))
+        if cap == 0:
+            return []
         for path in sorted(root.glob("*.json"), key=_mtime, reverse=True):
             if collection == "snapshots" and path.parent != root:
                 continue
@@ -273,8 +319,8 @@ class ConsumerStore:
             if isinstance(payload, dict):
                 payload.setdefault("id", path.stem)
                 records.append(payload)
-        if limit is not None:
-            return records[: max(0, int(limit))]
+                if cap is not None and len(records) >= cap:
+                    break
         return records
 
     def delete_collection(self, collection: str) -> int:
@@ -335,11 +381,15 @@ class ConsumerStore:
         _chmod_private(logs, 0o600)
 
     def log_tail(self, lines: int = 80) -> list[dict]:
-        records = engine_store.read_jsonl(self.home / "logs" / "events.jsonl")
-        return records[-max(1, int(lines)) :]
+        return _tail_jsonl(self.home / "logs" / "events.jsonl", max(1, int(lines)))
 
     # --- metadata -------------------------------------------------------------
-    def disk_usage(self) -> dict:
+    def disk_usage(self, *, ttl_s: float = 60.0) -> dict:
+        # /api/diagnostics is polled while the UI is open; walking every session
+        # workspace on each poll can mean tens of thousands of stat calls.
+        now = time.monotonic()
+        if self._disk_cache is not None and now - self._disk_cache[0] < ttl_s:
+            return dict(self._disk_cache[1])
         total = 0
         files = 0
         for root, _dirs, names in os.walk(self.home):
@@ -352,7 +402,12 @@ class ConsumerStore:
                     files += 1
                 except OSError:
                     continue
-        return {"bytes": total, "files": files}
+        payload = {"bytes": total, "files": files}
+        self._disk_cache = (now, dict(payload))
+        return payload
+
+    def invalidate_metadata_caches(self) -> None:
+        self._disk_cache = None
 
     def cleanup_temp(self, *, age_seconds: int = 86400) -> int:
         removed = 0
@@ -375,7 +430,9 @@ class ConsumerStore:
 
         Returns ``{"ok": True|False|None, "detail": str}`` — ``None`` means "could not
         verify" (no icacls, exotic filesystem), which diagnostics must surface as unknown
-        rather than as a green check (C.4.2 / PRD §8.5).
+        rather than as a green check (C.4.2 / PRD §8.5). The probe stays uncached so a
+        permission change is reflected on the next diagnostics refresh; only the much
+        heavier disk walk is cached.
         """
         if not self.home.is_dir():
             return {"ok": False, "detail": "数据目录不存在。"}

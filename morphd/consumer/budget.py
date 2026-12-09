@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -11,6 +12,38 @@ from datetime import datetime, timezone
 from .. import store as engine_store
 from .errors import ConsumerError
 from .store import ConsumerStore
+
+_EVENTS_CACHE: dict[str, tuple[int, int, list[dict]]] = {}
+_EVENTS_LOCK = threading.Lock()
+
+
+def _read_events_cached(path) -> list[dict]:
+    """Reuse the parsed journal until append_jsonl changes its size/mtime.
+
+    Status polling and every pre-call snapshot re-read the full month of events; nothing
+    is written between model calls, so the parse was pure repeated work.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return []
+    key = str(path.resolve())
+    with _EVENTS_LOCK:
+        cached = _EVENTS_CACHE.get(key)
+        if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+            return list(cached[2])
+    events = engine_store.read_jsonl(path)
+    with _EVENTS_LOCK:
+        _EVENTS_CACHE[key] = (stat.st_mtime_ns, stat.st_size, events)
+    return list(events)
+
+
+def invalidate_events_cache(path=None) -> None:
+    with _EVENTS_LOCK:
+        if path is None:
+            _EVENTS_CACHE.clear()
+        else:
+            _EVENTS_CACHE.pop(str(path.resolve()), None)
 
 
 def _month_key(now: datetime) -> str:
@@ -82,7 +115,7 @@ class ConsumerBudget:
             engine_store.atomic_write_text(self.journal, "")
 
     def events(self) -> list[dict]:
-        return engine_store.read_jsonl(self.journal)
+        return _read_events_cached(self.journal)
 
     def _month_events(self, now: datetime | None = None) -> list[dict]:
         now = now or datetime.now(timezone.utc)

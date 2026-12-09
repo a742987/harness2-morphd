@@ -283,7 +283,7 @@ class BaseAdapter:
         path = self._trajectory_path(Path(run_dir))
         if not path.is_file():
             return "(no trajectory)"
-        limit = max(200_000, obs_trunc * 4)
+        limit = max(1_000_000, obs_trunc * 4)
         rendered = self.substrate.read_trajectory(
             path, obs_trunc=obs_trunc, max_chars=limit
         )
@@ -743,21 +743,38 @@ class BaseAdapter:
         return run_dir
 
     def _deliverable_payload(self, workspace: Path, changed: dict) -> dict:
+        # Agent-created files are untrusted in size and count: read at most 500 KB per
+        # file and 5 MB of text in total instead of loading every artifact into the
+        # long-lived engine process.
         files: dict[str, dict] = {}
+        total_text = 0
         for rel, info in sorted(changed.items()):
+            if len(files) >= 200:
+                break
             path = workspace / rel
             text = ""
             binary = False
+            truncated = False
             try:
-                data = path.read_bytes()
+                with open(path, "rb") as fh:
+                    data = fh.read(500_001)
+            except OSError:
+                binary = True
+                data = b""
+            if not binary:
                 if b"\x00" in data[:8192]:
                     binary = True
                 else:
-                    text = data.decode("utf-8", errors="replace")[:500_000]
-            except OSError:
-                binary = True
-            files[rel] = {**info, "text": text, "binary": binary}
-        return {"files": files, "n_files": len(files)}
+                    if len(data) > 500_000:
+                        data = data[:500_000]
+                        truncated = True
+                    if total_text < 5_000_000:
+                        text = data.decode("utf-8", errors="replace")
+                        total_text += len(text)
+                    else:
+                        truncated = True
+            files[rel] = {**info, "text": text, "binary": binary, "truncated": truncated}
+        return {"files": files, "n_files": len(files), "truncated": len(changed) > len(files)}
 
 
 def _started(meta: dict) -> float:

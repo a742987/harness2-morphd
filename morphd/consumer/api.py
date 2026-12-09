@@ -22,6 +22,10 @@ from .service import ConsumerService
 from .settings import effective_settings
 
 MAX_BODY = 5 * 1024 * 1024
+# Match the cookie Max-Age in _exchange; a session that outlives its cookie is dead
+# weight, and the dict was previously never pruned for the life of the process.
+SESSION_TTL_S = 12 * 3600
+MAX_SESSIONS = 64
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -90,6 +94,13 @@ def _loopback_origin(origin: str | None, port: int) -> bool:
     return parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS and parsed.port == port
 
 
+class _ApiServer(ThreadingHTTPServer):
+    # The dashboard fires ten requests in parallel on refresh; the stdlib default backlog
+    # of 5 can reset connections on a busy loopback queue.
+    request_queue_size = 32
+    daemon_threads = True
+
+
 class LocalServer:
     def __init__(self, service: ConsumerService, *, port: int = 0):
         self.service = service
@@ -119,8 +130,7 @@ class LocalServer:
             pass
 
         Handler.server_ref = server_ref
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
-        self.httpd.daemon_threads = True
+        self.httpd = _ApiServer(("127.0.0.1", self.port), Handler)
         self._thread = threading.Thread(target=self.httpd.serve_forever, name="morphd-api", daemon=True)
         self._thread.start()
         runtime = self.service.store.home / "runtime"
@@ -183,24 +193,46 @@ class LocalServer:
     def check_bootstrap(self, token: str) -> bool:
         return hmac.compare_digest(str(token or ""), self.bootstrap_token)
 
+    def _prune_sessions(self, now: float) -> None:
+        expired = [
+            key for key, value in self._sessions.items() if now - float(value.get("at", 0)) > SESSION_TTL_S
+        ]
+        for key in expired:
+            self._sessions.pop(key, None)
+        if len(self._sessions) >= MAX_SESSIONS:
+            oldest = sorted(self._sessions.items(), key=lambda item: float(item[1].get("at", 0)))
+            for key, _value in oldest[: len(self._sessions) - MAX_SESSIONS + 1]:
+                self._sessions.pop(key, None)
+
     def new_session(self) -> tuple[str, str]:
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(32)
+        now = time.time()
         with self._lock:
-            self._sessions[token] = {"csrf": csrf, "at": time.time()}
+            self._prune_sessions(now)
+            self._sessions[token] = {"csrf": csrf, "at": now}
         return token, csrf
 
     def session(self, token: str | None) -> dict | None:
         if not token:
             return None
+        now = time.time()
         with self._lock:
-            return self._sessions.get(token)
+            value = self._sessions.get(token)
+            if value is None:
+                return None
+            if now - float(value.get("at", 0)) > SESSION_TTL_S:
+                self._sessions.pop(token, None)
+                return None
+            return value
 
 
 class ApiHandler(BaseHTTPRequestHandler):
     server_ref: LocalServer
     server_version = f"morphd/{APP_VERSION}"
     sys_version = ""
+    # A stalled local client must not pin a handler thread forever.
+    timeout = 30
 
     # --- plumbing -------------------------------------------------------------
     def log_message(self, fmt, *args):  # keep logs free of tokens and query strings
@@ -367,7 +399,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise ConsumerError("AUTH_REQUIRED", "启动令牌无效或已过期。", "使用本次启动打印的地址。")
         token, csrf = self.server_ref.new_session()
         cookie = (
-            f"morphd_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"
+            f"morphd_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_S}"
         )
         self._json({"csrf_token": csrf, "user": "local"}, headers={"Set-Cookie": cookie})
 

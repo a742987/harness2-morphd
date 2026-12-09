@@ -1,3 +1,61 @@
+# Release notes — v0.6.1 (Windows 10/11 x64)
+
+Patch release: hardening, correctness and performance. It is a drop-in replacement for
+v0.6.0 — the local data format stays at `version: 1`, no migration is required, and every
+setting, key reference and candidate remains readable.
+
+## Security and reliability
+
+- `.cmd`/`.bat` host launch quotes cmd.exe metacharacters, closing an argument-injection
+  path where session text such as `build&calc` could run as a second command.
+- BYOK HTTP refuses cross-host redirects (no `Authorization`/`x-api-key` replay), caps
+  response bodies, and only loopback/RFC1918/link-local endpoints may use plain HTTP.
+  Proxy TUN fake-IP ranges (`198.18.0.0/15`) are no longer mistaken for a LAN.
+- Fixes a budget-reservation leak when a job fails with an unexpected error; enqueue,
+  attention, settings and project read-modify-write paths now run under shared locks.
+- Snapshot pruning keeps snapshots referenced by applied/trial/kept candidates, so manual
+  revert and trial auto-rollback no longer fail with `NOT_FOUND`.
+- Harness files are decoded/encoded preserving GBK, UTF-8 BOM and CRLF; legacy candidate
+  hashes remain accepted, so pre-upgrade candidates can still be applied/reverted.
+- Ctrl+C termination (`0xC000013A`) is treated as an interrupted session, not a crash.
+- Session transcript decompression and deliverable capture are size-bounded.
+- Engine evidence verification now checks task count, run identity, per-run metrics and
+  recomputed deltas/CI; over-budget evaluations cannot be promoted.
+- Hidden-term scanning covers nested `json_equals` answers, UTF-16 files and larger
+  trajectories; sanitize leak paths are case-insensitive on Windows.
+- Promotion/rollback verification launches npm `.cmd` shims correctly.
+
+## Performance
+
+- Host discovery is cached for five minutes (the explicit refresh button still rescans),
+  so the dashboard no longer runs host `--version` probes on every refresh.
+- Process liveness uses `OpenProcess`/`QueryFullProcessImageNameW` instead of spawning
+  `tasklist`; log tails read only the tail; budget-journal parses are cached until an
+  append; diagnostics caches the disk walk; limited record scans stop after the limit.
+- Web UI requests have timeouts and stale-response sequencing; the duplicate
+  `/api/status` call on each refresh was removed.
+
+## Fixes
+
+- The setup wizard no longer closes when a provider is saved mid-flow.
+- Electron honors `start_minimized`, shows the degraded-tray banner reliably, and reloads
+  the window after an engine restart changes port.
+- CI checks that the CLI/tray platform `optionalDependency` matches the workspace version.
+
+## Verification
+
+380 pytest, 30 web, 7 CLI, 2 tray and 20 Electron tests pass; the visual/a11y/keyboard
+matrix passes 47 axe scans, 50 screenshots and 13/13 keyboard checks; vendor SHA256 is OK;
+unsigned artifacts pass `verify_release.ps1 -AllowUnsigned`.
+
+## Known limitations
+
+Unchanged from v0.6.0: artifacts remain unsigned (SmartScreen may warn); real-host,
+real-model, clean-VM, signing and portable-from-USB acceptance remain `n/a` in
+[`verification.md`](verification.md).
+
+---
+
 # Release notes — v0.6.0 (Windows 10/11 x64)
 
 ## Audience and positioning

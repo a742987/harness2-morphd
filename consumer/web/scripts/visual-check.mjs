@@ -34,7 +34,14 @@ const serve = argv.includes("--serve");
 const BASELINE_EXCLUDED_PREFIXES = ["hosts-", "diagnostics-"];
 // Finding 24 follow-up: relative-time labels ("15 小时前") re-bucket whenever the real
 // clock crosses an hour boundary, so seeding and rendering both use one frozen instant.
-const FIXED_NOW_MS = Date.UTC(2026, 10, 28, 12, 0, 0);
+// Anchor that instant to TODAY at 12:00 UTC: relative labels stay deterministic across
+// runs, while seeded data remains inside the real 7-day undo window enforced by the
+// Python service (a hardcoded date eventually made manual revert return CANDIDATE_STALE).
+const FIXED_NOW_MS = (() => {
+  const anchor = new Date();
+  anchor.setUTCHours(12, 0, 0, 0);
+  return anchor.getTime();
+})();
 function withFrozenSeedClock(fn) {
   const realNow = Date.now;
   Date.now = () => FIXED_NOW_MS;

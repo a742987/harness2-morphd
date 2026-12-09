@@ -39,7 +39,7 @@ SECRET_FILE_PATTERNS = (
 )
 SECRET_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".password-store"}
 LEAK_TOP_LEVEL_DIRS = {"rubrics", "expected", "reference", "solution", "criteria"}
-LEAK_TOP_LEVEL_FILES = {"RUBRICS.json", "task.json", "criteria.json"}
+LEAK_TOP_LEVEL_FILES = {"rubrics.json", "task.json", "criteria.json"}
 TEXT_LIMIT = 2_000_000
 
 _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -140,17 +140,19 @@ def sanitize_tree(
     dest.mkdir(parents=True, exist_ok=True)
     report = SanitizeReport(source=str(src), destination=str(dest))
     total = 0
-    ignore = store.WORKSPACE_IGNORES | SECRET_DIR_NAMES
+    ignore = {name.lower() for name in store.WORKSPACE_IGNORES | SECRET_DIR_NAMES}
 
     for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
         for name in list(dirnames):
-            if not Path(dirpath).relative_to(src).parts and name in LEAK_TOP_LEVEL_DIRS:
+            if not Path(dirpath).relative_to(src).parts and name.lower() in LEAK_TOP_LEVEL_DIRS:
                 report.skipped_leak_paths.append(name)
                 dirnames.remove(name)
         dirnames[:] = sorted(
             d
             for d in dirnames
-            if d not in ignore and not d.startswith(".git") and d not in SECRET_DIR_NAMES
+            if d.lower() not in ignore
+            and not d.lower().startswith(".git")
+            and d.lower() not in SECRET_DIR_NAMES
         )
         base = Path(dirpath)
         for name in sorted(filenames):
@@ -159,12 +161,12 @@ def sanitize_tree(
             if source.is_symlink():
                 report.skipped_symlinks.append(rel)
                 continue
-            if name.endswith(tuple(store._IGNORED_SUFFIXES)):
+            if name.lower().endswith(tuple(store._IGNORED_SUFFIXES)):
                 continue
             if is_secret_filename(name):
                 report.skipped_secret_files.append(rel)
                 continue
-            if not base.relative_to(src).parts and name in LEAK_TOP_LEVEL_FILES:
+            if not base.relative_to(src).parts and name.lower() in LEAK_TOP_LEVEL_FILES:
                 report.skipped_leak_paths.append(rel)
                 continue
             try:

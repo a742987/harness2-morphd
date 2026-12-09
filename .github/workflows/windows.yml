@@ -53,7 +53,9 @@ jobs:
         run: npm --prefix consumer/web test
       - name: CLI install and test
         run: |
-          npm --prefix packages/cli ci
+          # The optional platform engine is published by the release job; omitting it lets
+          # branch/tag CI build and test the launcher before that tarball exists on npm.
+          npm --prefix packages/cli ci --omit=optional
           npm --prefix packages/cli test
       - name: Tray test
         run: npm --prefix packages/tray test

@@ -19,6 +19,11 @@ from v0.5; the former Appendix C implementation contract now lives in
 > 2 tray / 20 Electron; visual matrix PASS with deterministic captures); the Electron
 > `pickFolder` bridge return shape was aligned to contract C.4.6 and the API response-shape
 > items moved from "verification pending" to verified. See [`verification.md`](verification.md).
+> **2026-12-09 optimization pass**: 380 pytest / 30 web / 7 CLI / 2 tray / 20 Electron all
+> green after hardening cmd.exe argument quoting, provider redirects/response caps,
+> reservation and state-write races, transcript size limits, snapshot retention, GBK/CRLF
+> harness fidelity, evidence verification, and polling hot spots. See the new note at the
+> top of [`verification.md`](verification.md); no branch-level requirement status changed.
 
 Status legend:
 

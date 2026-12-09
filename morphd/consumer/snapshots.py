@@ -97,10 +97,21 @@ class SnapshotManager:
         # Keep the newest N and always pin the project's earliest snapshot so that
         # "restore original harness" remains available after many applications.
         pinned = sorted(manifests, key=lambda item: item.get("created_at", ""))[0].get("id")
+        # A snapshot referenced by a candidate that can still be reverted or rolled back
+        # (applied/trial/kept) is part of the undo contract; pruning it by raw count made
+        # revert fail with NOT_FOUND and left trial auto-rollback stuck.
+        protected = {str(pinned)}
+        for candidate in self.store.list_records("candidates"):
+            if (
+                candidate.get("project_id") == project_id
+                and candidate.get("state") in ("applied", "trial", "kept")
+                and candidate.get("snapshot_id")
+            ):
+                protected.add(str(candidate.get("snapshot_id")))
         prunable = [
             item
             for item in manifests[keep:]
-            if item.get("id") != pinned
+            if str(item.get("id")) not in protected
         ]
         for item in prunable:
             sid = str(item.get("id"))

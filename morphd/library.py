@@ -58,8 +58,15 @@ def runtime_fingerprint(settings: Settings, runtime: str) -> str:
 def fingerprint_from_runs(settings: Settings, runtime: str) -> str:
     """The control hash actually stamped by the latest run, else a settings-only fallback."""
     candidates: list[tuple[str, dict]] = []
-    identity_root = settings.runs_root / runtime / "_identity"
-    if identity_root.is_dir():
+    # The runner writes resume identity under <runs>/<runtime>/adapt/_identity; older
+    # installs may still have <runs>/<runtime>/_identity. Read both so library entries are
+    # not quarantined against the wrong controls fingerprint.
+    for identity_root in (
+        settings.runs_root / runtime / "_identity",
+        settings.runs_root / runtime / "adapt" / "_identity",
+    ):
+        if not identity_root.is_dir():
+            continue
         for path in identity_root.glob("*.json"):
             payload = store.read_json(path)
             if isinstance(payload, dict) and payload.get("controls_hash"):

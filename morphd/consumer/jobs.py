@@ -425,53 +425,66 @@ class JobRunner:
     ) -> dict | None:
         # FR-C2 idempotency: the job id hashes host + session_id + session_end_at, so the
         # dedupe query must include the host dimension too; two hosts using the same
-        # session id never dedupe against each other.
-        existing = [
-            job
-            for job in self.store.list_records("jobs")
-            if job.get("session_id") == session.get("id") and job.get("host") == session.get("host")
-        ]
-        if existing:
-            return existing[0]
-        settings = self.settings.load()
-        project = self.store.read_record("projects", str(session.get("project_id"))) or {}
-        budget = {
-            "usd": float((project.get("budget") or {}).get("per_session_usd", settings["budget"]["per_session_usd"])),
-            "per_job_usd": float((project.get("budget") or {}).get("per_job_usd", settings["budget"]["per_job_usd"])),
-        }
-        job_id = _job_id(session)
-        job_dir = self.store.home / "jobs" / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-        job = {
-            "version": 1,
-            "id": job_id,
-            "session_id": session.get("id"),
-            "host": session.get("host"),
-            "project_id": session.get("project_id"),
-            "project": session.get("project"),
-            # C.4.4: the queue is ordered by session_end_at, not by wall-clock enqueue
-            # time (spooled late events would otherwise cut the line).
-            "session_end_at": session.get("ended_at") or _now(),
-            "state": "queued",
-            "created_at": _now(),
-            "updated_at": _now(),
-            "attempts": 0,
-            "budget": budget,
-            "model": dict(settings.get("models") or {}),
-            "candidate_id": None,
-            "checkpoint": {"stage": "queued"},
-            "error": None,
-            "force": bool(force),
-            # C4 (FR-C2 p95): the hook path persists a pending stub and defers the heavy
-            # transcript parse/redaction to the worker's triage stage.
-            "deferred_ingest": bool(deferred_ingest),
-            "dir": str(job_dir),
-        }
-        self.store.write_record("jobs", job_id, job)
-        session["job_id"] = job_id
-        session["status"] = "queued"
-        self.store.write_record("sessions", str(session["id"]), session)
-        self._push(job_id)
+        # session id never dedupe against each other. Two SessionEnd hooks (or two host
+        # processes) can race read-then-write, and a delivery without ended_at derives a
+        # different job id each time, so the whole check-then-create runs under one shared
+        # lock. Without it one session could be analyzed twice and billed twice.
+        with self.store.lock("jobs-enqueue"):
+            existing = [
+                job
+                for job in self.store.list_records("jobs")
+                if job.get("session_id") == session.get("id")
+                and job.get("host") == session.get("host")
+            ]
+            if existing:
+                return existing[0]
+            settings = self.settings.load()
+            project = self.store.read_record("projects", str(session.get("project_id"))) or {}
+            budget = {
+                "usd": float(
+                    (project.get("budget") or {}).get(
+                        "per_session_usd", settings["budget"]["per_session_usd"]
+                    )
+                ),
+                "per_job_usd": float(
+                    (project.get("budget") or {}).get(
+                        "per_job_usd", settings["budget"]["per_job_usd"]
+                    )
+                ),
+            }
+            job_id = _job_id(session)
+            job_dir = self.store.home / "jobs" / job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+            job = {
+                "version": 1,
+                "id": job_id,
+                "session_id": session.get("id"),
+                "host": session.get("host"),
+                "project_id": session.get("project_id"),
+                "project": session.get("project"),
+                # C.4.4: the queue is ordered by session_end_at, not by wall-clock enqueue
+                # time (spooled late events would otherwise cut the line).
+                "session_end_at": session.get("ended_at") or _now(),
+                "state": "queued",
+                "created_at": _now(),
+                "updated_at": _now(),
+                "attempts": 0,
+                "budget": budget,
+                "model": dict(settings.get("models") or {}),
+                "candidate_id": None,
+                "checkpoint": {"stage": "queued"},
+                "error": None,
+                "force": bool(force),
+                # C4 (FR-C2 p95): the hook path persists a pending stub and defers the heavy
+                # transcript parse/redaction to the worker's triage stage.
+                "deferred_ingest": bool(deferred_ingest),
+                "dir": str(job_dir),
+            }
+            self.store.write_record("jobs", job_id, job)
+            session["job_id"] = job_id
+            session["status"] = "queued"
+            self.store.write_record("sessions", str(session["id"]), session)
+            self._push(job_id)
         self.store.append_log("job_enqueued", job_id=job_id, session_id=session.get("id"))
         return job
 
@@ -963,6 +976,11 @@ class JobRunner:
                 self._fail(job, exc, session=session)
         except Exception as exc:
             wrapped = ConsumerError("INTERNAL", f"分析失败：{exc}", "查看诊断信息或重试。")
+            # An unexpected failure after the analyzer reserved budget must release that
+            # reservation before the retry/failure transition, exactly like the
+            # ConsumerError branch above. Otherwise committed spend stays open until the
+            # six-hour stale sweep and can block later analyses at $0 actually spent.
+            self._release_reservation(job)
             if int(job.get("attempts", 0) or 0) < 2:
                 job["state"] = "queued"
                 job["error"] = wrapped.to_dict()
@@ -991,6 +1009,7 @@ class JobRunner:
         return False
 
     def _finish(self, job: dict, session: dict, result: dict) -> None:
+        self._cancel.discard(str(job["id"]))
         if self._stop.is_set():
             self._mark_paused(str(job["id"]), reason="host_exit")
             return
@@ -1049,12 +1068,17 @@ class JobRunner:
         self.store.append_log("job_failed", job_id=job.get("id"), code=exc.code, message=exc.message)
 
     def _release_reservation(self, job: dict) -> None:
-        reservation = (job.get("checkpoint") or {}).get("reservation")
-        if reservation:
-            try:
-                self.budget.release(str(reservation), reason="job_stopped")
-            except Exception:
-                pass
+        checkpoint = dict(job.get("checkpoint") or {})
+        reservation = checkpoint.get("reservation")
+        if not reservation:
+            return
+        try:
+            self.budget.release(str(reservation), reason="job_stopped")
+        except Exception:
+            # Keep the checkpoint entry so recovery can retry the release.
+            return
+        checkpoint.pop("reservation", None)
+        job["checkpoint"] = checkpoint
 
     def _mark_paused(self, job_id: str, *, reason: str) -> None:
         job = self.store.read_record("jobs", job_id)
@@ -1070,6 +1094,7 @@ class JobRunner:
             self.store.append_log("job_paused", job_id=job_id, reason=reason)
 
     def _mark_canceled(self, job: dict) -> None:
+        self._cancel.discard(str(job["id"]))
         if not self._transition_ok(job["id"], "canceled"):
             return
         self._release_reservation(job)
@@ -1101,6 +1126,8 @@ class JobRunner:
         job["force"] = bool(force or job.get("force"))
         job["error"] = None
         job["attempts"] = 0
+        # A cancellation request against the previous run must not kill the retry.
+        self._cancel.discard(str(job_id))
         job["updated_at"] = _now()
         self.store.write_record("jobs", job_id, job)
         self._push(job_id)

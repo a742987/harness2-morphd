@@ -25,8 +25,43 @@ from .util import new_id
 ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_TIMEOUT = 60
 DEFAULT_MAX_OUTPUT = 4096
+# A completion is a few KB; an endpoint that streams an unbounded body must not be able
+# to exhaust the engine process memory.
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 # PRD §9 连接测试: a dedicated tiny cap so "Test" clicks cannot bypass the ledger.
 TEST_BUDGET_CAP_USD = 0.05
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects instead of replaying Authorization/x-api-key to a new host.
+
+    urllib's default redirect handler forwards request headers, so a compromised or
+    misconfigured provider endpoint could redirect the user's key to an attacker. BYOK
+    endpoints accept the final URL directly; a redirect means the Base URL is wrong and
+    should be surfaced, not followed.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _read_limited(resp, limit: int | None = None) -> bytes:
+    limit = MAX_RESPONSE_BYTES if limit is None else limit
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(min(64 * 1024, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ConsumerError(
+                "PROVIDER_UNAVAILABLE",
+                "模型服务的响应体过大，已停止读取。",
+                "检查 Base URL 是否指向正确的 API；若为网关，请将其限制为模型接口。",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @dataclass
@@ -47,11 +82,26 @@ class Completion:
         return self.cost_usd is not None
 
 
+_LOCAL_NETWORKS = tuple(
+    ipaddress.ip_network(net)
+    for net in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",  # IPv6 unique local
+        "fe80::/10",  # IPv6 link-local
+    )
+)
+
+
 def _is_local_url(base_url: str) -> bool:
     """Locality is decided from the RESOLVED address, never from a client-supplied flag.
 
     PRD C.3.9 permits plain http only for machine-local endpoints: loopback, RFC1918 /
-    link-local LAN (e.g. Ollama on another box), and ``.local`` mDNS names.
+    link-local LAN (e.g. Ollama on another box), and ``.local`` mDNS names. Only those
+    ranges count: Python's ``ip.is_private`` also covers 198.18.0.0/15 (proxy TUN fake
+    IPs), documentation and benchmark ranges, which must not make a public endpoint look
+    local and permit cleartext key transport.
     """
     try:
         host = urllib.parse.urlparse(base_url).hostname or ""
@@ -70,7 +120,9 @@ def _is_local_url(base_url: str) -> bool:
             ip = ipaddress.ip_address(address)
         except ValueError:
             continue
-        if ip.is_loopback or ip.is_link_local or ip.is_private:
+        if ip.is_loopback or ip.is_link_local:
+            return True
+        if any(ip in network for network in _LOCAL_NETWORKS):
             return True
     return False
 
@@ -242,7 +294,7 @@ class ProviderClient:
         self.key = key or ""
         self.timeout = int(provider.get("timeout_s", DEFAULT_TIMEOUT) or DEFAULT_TIMEOUT)
         self.test_mode = False
-        self._opener = urllib.request.build_opener()
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
         # Number of HTTP attempts the last successful _post() consumed (retries are real
         # billed calls); surfaced in usage["provider_attempts"] for cost auditing.
         self.last_attempts = 1
@@ -279,7 +331,7 @@ class ProviderClient:
             req = urllib.request.Request(url, data=data, headers=self._headers(), method="POST")
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
-                    body = resp.read()
+                    body = _read_limited(resp)
                     latency = int((time.monotonic() - started) * 1000)
                     self.last_attempts = attempt + 1
                     try:
@@ -315,7 +367,7 @@ class ProviderClient:
         started = time.monotonic()
         try:
             with self._opener.open(req, timeout=min(self.timeout, 20)) as resp:
-                body = resp.read()
+                body = _read_limited(resp)
                 return json.loads(body.decode("utf-8", errors="replace") or "{}"), int(
                     (time.monotonic() - started) * 1000
                 )
@@ -334,6 +386,13 @@ class ProviderClient:
         detail = safe[:500]
         if self.key:
             detail = detail.replace(self.key, "…")
+        if 300 <= status < 400:
+            return ConsumerError(
+                "PROVIDER_INVALID_REQUEST",
+                "服务商返回了重定向，morphd 不会跟随，以免把 Key 发到另一个地址。",
+                "把 Base URL 改为服务商文档中的最终地址后重试。",
+                details={"status": status, "location": safe[:300]},
+            )
         if status in (401, 403):
             return ConsumerError(
                 "PROVIDER_AUTH_FAILED",

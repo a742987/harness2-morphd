@@ -81,11 +81,12 @@ def test_help_offline_install_commands():
 # --- docs/release-notes.md (C.5 发布说明要求) ---
 
 
-def test_release_notes_v060_is_first_and_keeps_v050_history():
+def test_release_notes_v061_is_first_and_keeps_history():
     text = read("docs/release-notes.md")
-    assert text.startswith("# Release notes — v0.6.0")
+    assert text.startswith("# Release notes — v0.6.1")
+    assert "# Release notes — v0.6.0" in text
     assert "# Release notes — v0.5.0" in text
-    assert text.index("# Release notes — v0.6.0") < text.index("# Release notes — v0.5.0")
+    assert text.index("# Release notes — v0.6.1") < text.index("# Release notes — v0.6.0") < text.index("# Release notes — v0.5.0")
 
 
 def test_release_notes_v060_required_content():

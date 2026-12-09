@@ -1,4 +1,16 @@
-# Verification record (2026-10-24, refreshed 2026-11-28, Windows 10/11 x64)
+# Verification record (2026-10-24, refreshed 2026-11-28 and 2026-12-09, Windows 10/11 x64)
+
+> **2026-12-09 optimization pass**: a full-repo audit fixed and regression-tested: cmd.exe
+> argument injection for `.cmd`/`.bat` hosts, provider redirect credential leaks and
+> unbounded response bodies, budget-reservation leaks on unexpected job errors, a
+> transcript decompression bomb, enqueue/attention/settings read-modify-write races,
+> snapshot pruning that broke revert, GBK/CRLF harness-file corruption on apply, missing
+> hidden-term scanning for nested `json_equals` answers and UTF-16 workspace files, and
+> polling hot spots (host discovery probes, log-tail parsing, budget-journal parsing,
+> disk walks, pid checks). Frontend: request timeouts/sequencing, onboarding no longer
+> unmounts mid-wizard, `start_minimized` is honored, and a restarted engine reloads the
+> window. Automated counts below are the 2026-12-09 rerun: **380 pytest** plus the same
+> 30 web / 7 CLI / 2 tray / 20 Electron suites.
 
 > **v0.6 note (2026-11-18)**: the counts and artifact rows below were the last *executed*
 > evidence, captured at v0.5.0. The v0.6 conformance fixes (portable launch arguments, setup
@@ -32,18 +44,18 @@ variables.
 
 | Suite | Command | Result |
 |---|---|---|
-| Engine + consumer | `.venv-win\Scripts\python.exe -X utf8 -m pytest -q` | **335 collected, all pass (2026-11-28 rerun)** |
+| Engine + consumer | `.venv-win\Scripts\python.exe -X utf8 -m pytest -q` | **380 collected, all pass (2026-12-09 rerun)** |
 | Python lint | `.venv-win\Scripts\ruff.exe check morphd tests` | all checks pass (2026-11-28 rerun) |
 | Vendor integrity | `powershell scripts\verify_vendor.ps1` | all vendored files OK (2026-11-28 rerun) |
 | Web unit | `npm --prefix consumer/web test` | 30 Vitest tests pass (2026-11-28 rerun) |
 | Web design lint | `npm --prefix consumer/web run lint` | three-color/radius/lint + tsc pass |
 | Web build | `npm --prefix consumer/web run build` | Vite build pass; UI assets emitted |
-| Visual/a11y matrix | `npm --prefix consumer/web run test:visual:matrix` | **PASS (2026-11-28): 47 axe scans, 50 screenshots, 13/13 keyboard checks; 0 serious/critical/moderate/minor; 0 horizontal overflow. Runs with a deterministic capture pipeline; the screenshot-hash baseline reports drift as advisory (fractional-DPI rasterization noise) — pixel baseline-diff remains an n/a register item.** |
+| Visual/a11y matrix | `npm --prefix consumer/web run test:visual:matrix` | **PASS (2026-11-28; re-run 2026-12-09): 47 axe scans, 50 screenshots, 13/13 keyboard checks; 0 serious/critical/moderate/minor; 0 horizontal overflow. Runs with a deterministic capture pipeline; the screenshot-hash baseline reports drift as advisory (fractional-DPI rasterization noise) — pixel baseline-diff remains an n/a register item.** |
 | NPM CLI | `npm --prefix packages/cli test` | 7/7 pass (fake engine, `.cmd` launcher path; 2026-11-28 rerun) |
 | Tray helper | `npm --prefix packages/tray test` | 2/2 pass (attach-only, no host spawn) |
 | Electron security | `npm --prefix consumer/electron test` | 20/20 pass (sandbox/CSP/IPC/preload/folder picker/checksum/data-dir precedence; 2026-11-28 rerun) |
 | Electron typecheck/build | `npm --prefix consumer/electron run build` | tsc pass |
-| Full workspace test | `npm test` | ruff + 335 pytest + web + CLI + tray + Electron pass (2026-11-28) |
+| Full workspace test | `npm test` | ruff + 380 pytest + web + CLI + tray + Electron pass (2026-12-09) |
 | Release verification | `powershell scripts\verify_release.ps1 -ReleaseDir release -AllowUnsigned` | **release verification: OK (2026-11-28 rerun)** |
 
 The new regression groups cover:
@@ -94,6 +106,26 @@ The new regression groups cover:
   (`p = Path("f").write_text(...)`) while leaving the same write inside a function allowed;
 - stricter settings/project validation rejects non-boolean cadence flags, model refs that are not
   `provider/model`, and project budgets/cadence out of range.
+
+## Windows packaging results (rebuilt 2026-12-09, v0.6.1)
+
+Executed the full release pipeline locally after the 2026-12-09 suites were green:
+`powershell scripts\build_release.ps1 -SkipTests -ElectronMirror … -BuilderMirror …`
+(`-SkipTests` skips only the nested repeat; `npm test` and the visual matrix had already
+passed). `verify_release.ps1 -ReleaseDir release -AllowUnsigned` → **release verification:
+OK**.
+
+| Artifact | Result |
+|---|---|
+| Engine | PyInstaller `--onefile` → `dist\morphd-engine.exe` (26.5 MB); `version` prints 0.6.1 + pinned runtime versions |
+| Platform package | `harness2-morphd-win32-x64-0.6.1.tgz` (27.5 MB, engine + `SHA256SUMS`), sha256 `c5e22517…13603a02` |
+| CLI package | `harness2-morphd-cli-0.6.1.tgz` (10,199 bytes) |
+| Tray package | `harness2-morphd-tray-0.6.1.tgz` (6,761 bytes) |
+| Electron portable (required) | `harness2-morphd-portable.exe` (108,893,143 bytes), sha256 `eebad071…f87cdc52` |
+| Electron NSIS (optional) | `harness2-morphd-setup.exe` (109,116,281 bytes), sha256 `89c29ba5…49926bd55` |
+| Signing | **Unsigned** — no Authenticode certificate configured; `signing-status.json` records it |
+| Checksums / SBOM | `release\SHA256SUMS-windows.txt` (7 files); CycloneDX 1.5 SBOM with 56 components / 5 release artifacts |
+| Verification | `verify_release.ps1 -AllowUnsigned` OK (complete checksums, SBOM, portable present, unsigned explicitly allowed) |
 
 ## Windows packaging results (rebuilt 2026-11-28, v0.6.0)
 

@@ -429,12 +429,14 @@ def _dsh_idle_watcher(service: ConsumerService, home: Path, *, idle_seconds: int
                     _time.sleep(5)
                     continue
                 now = _time.time()
+                live: set[str] = set()
                 for path in tasksource.discover_sessions(root):
                     try:
                         st = path.stat()
                     except OSError:
                         continue
                     key = str(path)
+                    live.add(key)
                     signature = f"{key}|{st.st_mtime}|{st.st_size}"
                     unchanged = seen.get(key) == (st.st_mtime, st.st_size)
                     seen[key] = (st.st_mtime, st.st_size)
@@ -495,6 +497,16 @@ def _dsh_idle_watcher(service: ConsumerService, home: Path, *, idle_seconds: int
                         )
                     except Exception as exc:
                         service.store.append_log("dsh_idle_ingest_failed", path=str(path), error=str(exc))
+                if len(seen) > 5000:
+                    for key in [key for key in seen if key not in live]:
+                        seen.pop(key, None)
+                if len(notified) > 5000:
+                    for signature in [
+                        signature
+                        for signature in notified
+                        if signature.split("|", 1)[0] not in live
+                    ]:
+                        notified.discard(signature)
             except Exception as exc:
                 service.store.append_log("dsh_watch_error", error=str(exc))
             _time.sleep(3)

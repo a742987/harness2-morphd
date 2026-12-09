@@ -86,9 +86,34 @@ def _is_corrective(text: str, last_failed: bool) -> bool:
     return last_failed or any(cue in low for cue in CORRECTION_CUES)
 
 
+MAX_SESSION_FILE_BYTES = 64 * 1024 * 1024
+MAX_SESSION_TEXT_BYTES = 128 * 1024 * 1024
+
+
+def _read_limited_stream(reader, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = reader.read(min(1024 * 1024, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ValueError("session transcript exceeds the local size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _read_jsonl(path: Path) -> list[dict]:
+    path = Path(path)
     try:
-        raw = Path(path).read_bytes()
+        if path.stat().st_size > MAX_SESSION_FILE_BYTES:
+            raise ConsumerError(
+                "INVALID_REQUEST",
+                "会话文件过大，已拒绝读取。",
+                "归档或清理该会话文件后重试。",
+            )
+        raw = path.read_bytes()
     except OSError as exc:
         raise ConsumerError("INVALID_REQUEST", f"无法读取会话文件：{exc}", "检查会话路径。") from exc
     if raw[:4] == b"\x28\xb5\x2f\xfd":
@@ -96,9 +121,13 @@ def _read_jsonl(path: Path) -> list[dict]:
             import zstandard
 
             with zstandard.ZstdDecompressor().stream_reader(raw) as reader:
-                raw = reader.read()
+                raw = _read_limited_stream(reader, MAX_SESSION_TEXT_BYTES)
+        except ConsumerError:
+            raise
         except Exception as exc:
             raise ConsumerError("INVALID_REQUEST", f"无法解压会话文件：{exc}", "检查会话文件。") from exc
+    if len(raw) > MAX_SESSION_TEXT_BYTES:
+        raise ConsumerError("INVALID_REQUEST", "会话文件解压后过大，已拒绝读取。", "归档或清理该会话文件后重试。")
     rows = []
     for line in raw.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
@@ -695,6 +724,10 @@ def crash_from_exit(code: object) -> bool:
         return True
     if value in (130, 137, 143):
         return False
+    # Ctrl+C termination is an operator interruption, not a host crash. NTSTATUS values
+    # share the high bit with the crash range, so check it before the generic test.
+    if value == 0xC000013A:  # STATUS_CONTROL_C_EXIT
+        return False
     if 128 < value < 256:
         return True
     if value >= 0xC0000000:
@@ -707,7 +740,7 @@ def end_reason_from_exit(code: int | None, *, stderr: str = "") -> str:
         return "interrupted"
     if code == 0:
         return "completed"
-    if code in (130, 143):
+    if code in (130, 143) or code == 0xC000013A:
         return "aborted"
     if code == 137:
         return "interrupted"
