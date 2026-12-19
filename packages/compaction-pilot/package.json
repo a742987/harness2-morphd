@@ -1,0 +1,17 @@
+{
+  "name": "@morphd/compaction-pilot",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./dsh": "./dsh.mjs",
+    "./local": "./local.mjs"
+  },
+  "pi": {
+    "extensions": ["./pi.js"]
+  },
+  "scripts": {
+    "demo": "node demo.mjs",
+    "test": "node --test"
+  }
+}

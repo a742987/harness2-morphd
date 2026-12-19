@@ -43,6 +43,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+      - name: Compaction pilot tests
+        shell: pwsh
+        run: |
+          $env:MORPHD_TEST_PYTHON = (Get-Command python.exe).Source
+          npm --prefix packages/compaction-pilot test
       - name: Web install
         run: npm --prefix consumer/web ci
       - name: Web design lint (three-color/radius tokens + tsc; C.5 消费层)
