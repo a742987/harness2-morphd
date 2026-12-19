@@ -101,6 +101,12 @@ jobs:
       - name: Python tests
         run: python -X utf8 -m pytest -q
 
+      - name: Compaction pilot tests
+        shell: pwsh
+        run: |
+          $env:MORPHD_TEST_PYTHON = (Get-Command python.exe).Source
+          npm --prefix packages/compaction-pilot test
+
       - name: Vendor integrity
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_vendor.ps1
 

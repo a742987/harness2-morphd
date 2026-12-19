@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 from pathlib import Path
 
 from .. import store as engine_store
@@ -46,8 +47,8 @@ class SnapshotManager:
             # hash (callers compare decoded current content against it).
             try:
                 data = target.read_bytes()
-            except OSError:
-                data = text.encode("utf-8")
+            except OSError as exc:
+                raise ConsumerError("APPLY_CONFLICT", "无法备份原文件。", "检查文件后重试。") from exc
             backup = backup_root / "files" / rel
             engine_store.atomic_write_bytes(backup, data)
             entries.append(
@@ -66,6 +67,7 @@ class SnapshotManager:
             "project_id": project["id"],
             "project": str(Path(project_root).resolve()),
             "created_at": engine_store.utc_now(),
+            "created_ns": time.time_ns(),
             "reason": reason,
             "candidate_id": candidate_id,
             "entries": entries,
@@ -80,23 +82,25 @@ class SnapshotManager:
             .get("snapshot_limit", 10)
             or 10
         )
-        self._prune(project["id"], keep=max(5, keep))
+        self._prune(project["id"], kind, keep=max(5, keep))
         self.store.append_log(
             "snapshot_created", snapshot_id=snapshot_id, host=kind, reason=reason, files=len(entries)
         )
         return manifest
 
-    def _prune(self, project_id: str, *, keep: int = 10) -> None:
+    def _prune(self, project_id: str, host: str | None = None, *, keep: int = 10) -> None:
         manifests = [
             item
             for item in self.store.list_records("snapshots")
-            if item.get("project_id") == project_id
+            if item.get("project_id") == project_id and item.get("host") == host
         ]
+        manifests.sort(key=lambda item: (item.get("created_at", ""), item.get("created_ns", 0)),
+                       reverse=True)
         if len(manifests) <= keep:
             return
         # Keep the newest N and always pin the project's earliest snapshot so that
         # "restore original harness" remains available after many applications.
-        pinned = sorted(manifests, key=lambda item: item.get("created_at", ""))[0].get("id")
+        pinned = manifests[-1].get("id")
         # A snapshot referenced by a candidate that can still be reverted or rolled back
         # (applied/trial/kept) is part of the undo contract; pruning it by raw count made
         # revert fail with NOT_FOUND and left trial auto-rollback stuck.
@@ -111,7 +115,7 @@ class SnapshotManager:
         prunable = [
             item
             for item in manifests[keep:]
-            if str(item.get("id")) not in protected
+            if str(item.get("id")) not in protected and not item.get("undo")
         ]
         for item in prunable:
             sid = str(item.get("id"))
@@ -166,19 +170,19 @@ class SnapshotManager:
             restored.append(str(entry.get("rel")))
         return restored
 
-    def first_for_project(self, project_id: str) -> dict | None:
+    def first_for_project(self, project_id: str, host: str) -> dict | None:
         manifests = [
             item
             for item in self.store.list_records("snapshots")
-            if item.get("project_id") == project_id and item.get("reason") in ("original", "first-apply")
+            if item.get("project_id") == project_id and item.get("host") == host and item.get("reason") in ("original", "first-apply")
         ]
         if manifests:
-            return sorted(manifests, key=lambda item: item.get("created_at", ""))[0]
+            return sorted(manifests, key=lambda item: (item.get("created_at", ""), item.get("created_ns", 0)))[0]
         all_for_project = [
             item
             for item in self.store.list_records("snapshots")
-            if item.get("project_id") == project_id
+            if item.get("project_id") == project_id and item.get("host") == host
         ]
         if not all_for_project:
             return None
-        return sorted(all_for_project, key=lambda item: item.get("created_at", ""))[0]
+        return sorted(all_for_project, key=lambda item: (item.get("created_at", ""), item.get("created_ns", 0)))[0]

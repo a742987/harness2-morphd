@@ -17,6 +17,7 @@ from .hosts import HostManager
 from .keychain import KeyVault
 from .migrations import CURRENT_VERSION, MIGRATIONS
 from .providers import validate_provider
+from .session_import import intake_id
 from .settings import ProjectManager, SettingsManager, validate_project, validate_settings
 from .store import ConsumerStore
 from .util import excluded, is_secret_path
@@ -378,7 +379,9 @@ def import_bundle(store: ConsumerStore, bundle, *, confirm: bool = False) -> dic
     return {"ok": True, "conflicts": conflicts, "imported": imported}
 
 
-def _purge_spool(store: ConsumerStore, session_ids: set[str]) -> int:
+def _purge_spool(
+    store: ConsumerStore, session_ids: set[str], project_id: str | None = None
+) -> int:
     """FR-C9 residue: intake spool files carry the UNREDACTED host payload (user_turns
     text, absolute paths) until the deferred ingest succeeds. Deleting a session — or
     letting one expire — must remove its spooled raw copy too, not just the record.
@@ -396,7 +399,13 @@ def _purge_spool(store: ConsumerStore, session_ids: set[str]) -> int:
             continue
         inner = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
         sid = str(inner.get("session_id") or inner.get("sessionId") or payload.get("session_id") or "")
-        if sid and sid in session_ids:
+        if inner.get("host") and not sid.strip():
+            sid = intake_id(str(inner["host"]), inner)
+        root = inner.get("project_root") or inner.get("workspace")
+        project_match = (project_id and root and ProjectManager(store).for_root(
+            Path(str(root)), create=False
+        )["id"] == project_id)
+        if (sid and sid in session_ids) or project_match:
             try:
                 path.unlink()
                 dropped += 1
@@ -485,33 +494,51 @@ def delete_scope(
     session_id: str | None = None,
     project_id: str | None = None,
 ) -> dict:
+    with store.lock("session-intake"):
+        return _delete_scope_locked(store, scope, session_id=session_id, project_id=project_id)
+
+
+def _delete_scope_locked(
+    store: ConsumerStore,
+    scope: str,
+    *,
+    session_id: str | None = None,
+    project_id: str | None = None,
+) -> dict:
     if scope not in ("session", "project", "all"):
         raise ConsumerError("INVALID_REQUEST", "未知的删除范围", "选择会话、项目或全部数据。")
+    target = session_id if scope == "session" else project_id
+    if scope != "all" and (
+        not isinstance(target, str) or not target.strip() or target != target.strip()
+    ):
+        raise ConsumerError("INVALID_REQUEST", "缺少有效的删除目标。", "请指定会话或项目 ID。")
     removed = {"sessions": 0, "jobs": 0, "candidates": 0, "snapshots": 0, "files": 0}
     sessions = store.list_records("sessions")
     jobs = store.list_records("jobs")
     candidates = store.list_records("candidates")
 
-    def match(record: dict) -> bool:
+    def match(record: dict, *, session_record: bool = False) -> bool:
         if scope == "all":
             return True
         if scope == "session":
-            return record.get("session_id") == session_id or record.get("id") == session_id
+            return record.get("id" if session_record else "session_id") == session_id
         return record.get("project_id") == project_id
 
     session_ids: set[str] = set()
     candidate_ids: set[str] = set()
     job_ids: set[str] = set()
     project_ids: set[str] = set()
+    if scope == "session":
+        session_ids.add(session_id)
     if scope == "project" and project_id:
         project_ids.add(str(project_id))
     for record in sessions:
-        if match(record):
+        if match(record, session_record=True):
             session_ids.add(str(record.get("id")))
             store.delete_record("sessions", str(record.get("id")))
             shutil.rmtree(store.home / "sessions" / str(record.get("id")), ignore_errors=True)
             removed["sessions"] += 1
-    removed["files"] += _purge_spool(store, session_ids)
+    removed["files"] += _purge_spool(store, session_ids, project_id if scope == "project" else None)
     for record in candidates:
         if match(record) or record.get("session_id") in session_ids:
             candidate_ids.add(str(record.get("id")))
@@ -538,7 +565,6 @@ def delete_scope(
     for manifest in store.list_records("snapshots"):
         if (
             match(manifest)
-            or manifest.get("project_id") == project_id
             or manifest.get("candidate_id") in candidate_ids
         ):
             sid = str(manifest.get("id"))

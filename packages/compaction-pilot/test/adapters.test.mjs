@@ -106,3 +106,53 @@ test("dsh v3 fake proves task collection without inferring a compaction", {
     rmSync(tmp, { recursive: true });
   }
 });
+
+test("Pi binds explicit corrections to one settled task and never infers them from silence", () => {
+  const hooks = new Map();
+  const notices = [];
+  let command;
+  const ctx = { cwd: "alpha", model: { id: "1" }, isIdle: () => true, hasUI: true,
+    ui: { notify: text => notices.push(text) } };
+  morphd({ on: (name, fn) => hooks.set(name, fn), registerCommand: (_, c) => { command = c; } });
+  const run = action => command.handler(action, ctx);
+  run("sqlite");
+  run("observe");
+  hooks.get("session_before_compact")({ branchEntries: [
+    { type: "message", message: { role: "user", content: "Project database: SQLite" } },
+  ] }, ctx);
+  hooks.get("session_compact")({ compactionEntry: { id: "a" } }, ctx);
+  hooks.get("context_with_system")({ messages: [] }, ctx);
+  hooks.get("agent_settled")({ retrying: true }, ctx);
+  assert.equal(notices.length, 2);
+  hooks.get("agent_settled")({}, ctx);
+  run("corrected");
+  run("corrected");
+  run("status");
+  assert.match(notices.at(-1), /1\/1/);
+  run("postgresql");
+  run("corrected");
+  run("status");
+  assert.doesNotMatch(notices.at(-1), /1\/1/);
+});
+
+test("a newer database marker suppresses the old Pi preview", () => {
+  const hooks = new Map();
+  const notices = [];
+  let command;
+  const ctx = { cwd: "alpha", model: { id: "1" }, isIdle: () => true, hasUI: true,
+    ui: { notify: text => notices.push(text) } };
+  morphd({ on: (name, fn) => hooks.set(name, fn), registerCommand: (_, c) => { command = c; } });
+  command.handler("sqlite", ctx);
+  command.handler("observe", ctx);
+  hooks.get("session_before_compact")({ branchEntries: [
+    { type: "message", message: { role: "user", content: "Project database: SQLite" } },
+  ] }, ctx);
+  hooks.get("session_compact")({ compactionEntry: { id: "a" } }, ctx);
+  hooks.get("context_with_system")({ messages: [
+    { role: "user", content: "Project database: PostgreSQL" },
+  ] }, ctx);
+  hooks.get("agent_settled")({}, ctx);
+  command.handler("status", ctx);
+  assert.match(notices.at(-1), /decision changed/i);
+  assert.equal(notices.some(text => text.includes("Preview only")), false);
+});

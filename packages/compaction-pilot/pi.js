@@ -20,6 +20,13 @@ export default function morphd(pi) {
   let taskSequence = 0;
   let last = "No observation yet.";
   let lastProject;
+  let pending;
+  let judged = 0;
+  let repeated = 0;
+  function forgetResults() {
+    pending = undefined;
+    judged = repeated = 0;
+  }
   const project = ctx => resolve(ctx.cwd);
   const environment = ctx => JSON.stringify([ctx.model?.provider, ctx.model?.id]);
 
@@ -29,6 +36,10 @@ export default function morphd(pi) {
   }
 
   function current(ctx) {
+    if (pending && (pending.project !== project(ctx) || pending.environment !== environment(ctx))) {
+      forgetResults();
+      last = "Observation scope changed.";
+    }
     if (active && (active.event.scope.project !== project(ctx)
         || active.event.scope.environment !== environment(ctx))) {
       reset();
@@ -46,13 +57,25 @@ export default function morphd(pi) {
       current(ctx);
       const cwd = project(ctx);
       if (action === "status") return notify(lastProject === cwd ? last : "No observation yet.");
+      if (action === "corrected" || action === "verified") {
+        if (!pending || active || pending.revision !== decision?.revision) return;
+        judged++;
+        if (action === "corrected") repeated++;
+        const cause = pending.present && action === "corrected"
+          ? " Marker was present. Cause unresolved." : "";
+        last = "Repeated corrections: " + repeated + "/" + judged + "." + cause;
+        pending = undefined;
+        return notify(last);
+      }
       if (action === "off") {
+        pending = undefined;
         reset();
         lastProject = cwd;
         last = "Observation stopped.";
         return notify(last);
       }
       if (action === "clear") {
+        forgetResults();
         reset();
         decision = undefined;
         lastProject = cwd;
@@ -61,6 +84,7 @@ export default function morphd(pi) {
       }
       const value = Object.hasOwn(values, action) ? values[action] : null;
       if (value) {
+        forgetResults();
         reset();
         decision = { database: value, revision: String(++revision), project: cwd };
         lastProject = cwd;
@@ -69,6 +93,7 @@ export default function morphd(pi) {
       }
       if (action === "observe" && decision?.project === cwd) {
         if (current(ctx)) return notify("An observation is already armed.");
+        pending = undefined;
         const scope = {
           host: "pi", project: decision.project, build: "unverified",
           environment: environment(ctx), decisionRevision: decision.revision,
@@ -82,14 +107,29 @@ export default function morphd(pi) {
         last = "Observing the next relevant task.";
         return notify(last);
       }
-      notify("Use /morphd sqlite, postgresql, observe, status, off or clear.");
+      notify("Use /morphd sqlite, postgresql, observe, corrected, verified, status, off or clear.");
     },
   });
+
+  function changed(messages) {
+    const found = messages.some(message => message?.role === "user"
+      && Object.values(values).some(value => value !== decision.database
+        && mentions(message, marker(value))));
+    if (found) {
+      reset();
+      forgetResults();
+      decision = undefined;
+      last = "Project decision changed or conflicting markers found. Confirm the current database.";
+    }
+    return found;
+  }
 
   pi.on("session_before_compact", (event, ctx) => {
     const task = current(ctx);
     if (!task || !decision) return;
-    task.before = event.branchEntries?.some(entry =>
+    const entries = event.branchEntries ?? [];
+    if (changed(entries.filter(e => e?.type === "message").map(e => e.message))) return;
+    task.before = entries.some(entry =>
       entry?.type === "message" && entry.message?.role === "user"
         && mentions(entry.message, marker(decision.database))) === true;
   });
@@ -109,6 +149,7 @@ export default function morphd(pi) {
   pi.on("context_with_system", (event, ctx) => {
     const task = current(ctx);
     if (!task?.checked || !Array.isArray(event.messages) || !decision) return;
+    if (changed(event.messages)) return;
     const present = event.messages.some(message => mentions(message, marker(decision.database)));
     const result = task.pilot.context(task.event, present ? "present" : "missing");
     if (result?.status === "preview") task.preview = result.text;
@@ -116,7 +157,11 @@ export default function morphd(pi) {
   });
   pi.on("agent_settled", (event, ctx) => {
     const task = current(ctx);
-    if (!task || !ctx.isIdle()) return;
+    if (!task || !ctx.isIdle() || event.retrying || event.final === false) return;
+    if (task.committed && !event.aborted && !event.error && (task.present || task.preview)) {
+      pending = { project: project(ctx), environment: environment(ctx),
+        revision: decision.revision, present: task.present };
+    }
     task.pilot.settle(task.event.id);
     last = event.aborted ? "Task cancelled. Outcome unknown."
       : !task.committed ? "No successful compaction. Outcome unknown."
@@ -126,13 +171,19 @@ export default function morphd(pi) {
     reset();
     if (ctx.hasUI) ctx.ui.notify(last, "info");
   });
-  pi.on("model_select", reset);
+  pi.on("model_select", () => {
+    reset();
+    forgetResults();
+    last = "Observation scope changed.";
+  });
   function clearSession() {
+    forgetResults();
     reset();
     decision = undefined;
     lastProject = undefined;
     last = "No observation yet.";
   }
+  pi.on("session_start", clearSession);
   pi.on("session_tree", clearSession);
   pi.on("session_shutdown", clearSession);
 }

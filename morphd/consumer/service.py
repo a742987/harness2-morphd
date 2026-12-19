@@ -21,7 +21,7 @@ from .manual import ManualProjectManager
 from .privacy import delete_scope, export_bundle, retention_sweep, write_export
 from .privacy import diagnostics as build_diagnostics
 from .providers import ProvidersManager, estimate_analysis_usd
-from .session_import import context_from_payload, ingest
+from .session_import import context_from_payload, ingest, intake_id
 from .settings import (
     DEFAULT_SETTINGS,
     ProjectManager,
@@ -412,6 +412,15 @@ class ConsumerService:
         else:
             if not str(session.get("source_workspace") or "").strip():
                 raise ConsumerError("INVALID_REQUEST", "这个会话没有 workspace，无法分析。", "没有可分析的证据。")
+            if session.get("ingest_state") == "pending" and session.get("spool_path"):
+                project = self.store.read_record("projects", session["project_id"]) or {}
+                if self.attention.is_paused() or project.get("never_learn"):
+                    return {"ok": True, "queued": False, "job_id": None,
+                            "reason": "never_learn" if project.get("never_learn") else "paused",
+                            "requires_confirmation": False}
+                queued = self.jobs.enqueue(session, force=True, deferred_ingest=True)
+                return {"ok": True, "job_id": queued["id"], "queued": True,
+                        "requires_confirmation": False}
             context = context_from_payload(
                 {
                     **session,
@@ -435,8 +444,6 @@ class ConsumerService:
                     "requires_confirmation": False,
                 }
             job_id = result.get("job_id")
-        session["status"] = "queued"
-        self.store.write_record("sessions", session_id, session)
         return {"ok": True, "job_id": job_id, "queued": True, "requires_confirmation": False}
 
     def jobs_list(self, *, state: str | None = None) -> list[dict]:
@@ -670,6 +677,10 @@ class ConsumerService:
 
     def reset_learning(self, *, confirm: bool = False) -> dict:
         """Delete suggestions/jobs and derived trial state; keep settings, keys and sessions."""
+        with self.store.lock("session-intake"), self.store.lock("harness-apply"):
+            return self._reset_learning_locked(confirm=confirm)
+
+    def _reset_learning_locked(self, *, confirm: bool) -> dict:
         import shutil
 
         if not confirm:
@@ -677,6 +688,15 @@ class ConsumerService:
         removed = {"candidates": 0, "jobs": 0, "diffs": 0}
         for candidate in self.store.list_records("candidates"):
             cid = str(candidate.get("id"))
+            if candidate.get("state") in ("applied", "trial", "kept") and candidate.get("snapshot_id"):
+                snapshot = self.store.read_record("snapshots", candidate["snapshot_id"])
+                if snapshot:
+                    # Keep only the preconditions required to safely undo owned files.
+                    snapshot["undo"] = {
+                        key: candidate[key] for key in ("applied_files", "applied_bytes", "added_files")
+                        if key in candidate
+                    }
+                    self.store.write_record("snapshots", snapshot["id"], snapshot)
             self.store.delete_record("candidates", cid)
             shutil.rmtree(self.store.home / "candidates" / cid, ignore_errors=True)
             removed["candidates"] += 1
@@ -685,6 +705,10 @@ class ConsumerService:
             self.store.delete_record("jobs", jid)
             shutil.rmtree(self.store.home / "jobs" / jid, ignore_errors=True)
             removed["jobs"] += 1
+        for session in self.store.list_records("sessions"):
+            if session.get("job_id"):
+                session.update(job_id=None, status="pending" if session.get("ingest_state") == "pending" else "recorded")
+                self.store.write_record("sessions", session["id"], session)
         for path in (self.store.home / "diffs").glob("*.diff"):
             try:
                 path.unlink()
@@ -762,6 +786,10 @@ class ConsumerService:
         return path
 
     def _drain_spool(self) -> None:
+        with self.store.lock("session-intake"):
+            self._drain_spool_locked()
+
+    def _drain_spool_locked(self) -> None:
         spool = self.store.home / "spool"
         # *.failed files are retried every service start (a transient ingest failure must
         # not strand the raw payload forever), and anything older than the retention
@@ -784,7 +812,14 @@ class ConsumerService:
                 continue
             try:
                 if payload.get("type") == "session-end":
-                    self.session_end(payload.get("payload") or {})
+                    inner = payload.get("payload") or {}
+                    if payload.get("retained_for_ingest"):
+                        sid = intake_id(str(inner.get("host")), inner)
+                        pending = self.store.read_record("sessions", sid)
+                        if (pending and pending.get("ingest_state") == "pending"
+                                and pending.get("spool_path") == str(path)):
+                            continue  # The worker needs the original turns after restart.
+                    self.session_end(inner)
                 elif payload.get("type") == "session-start":
                     # A stale start event from a previous host must not leave focus mode on.
                     try:

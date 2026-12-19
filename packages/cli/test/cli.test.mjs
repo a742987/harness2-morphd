@@ -104,3 +104,16 @@ test("missing platform package is actionable", () => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /missing file/);
 });
+
+test("invalid uninstall target never falls back to all hosts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "morphd-cli-"));
+  const { script, log } = fakeEngine(dir);
+  writeFileSync(join(dir, "install.json"), JSON.stringify({ hosts: [{ host: "dsh" }] }));
+  for (const args of [["--host"], ["--host", "--delete-data"], ["--host", "bad"],
+    ["--host=codex"], ["--host", "codex", "--host", "dsh"], ["--hos"]]) {
+    const result = run(["uninstall", "--home", dir, ...args], script);
+    assert.notEqual(result.status, 0, JSON.stringify(args));
+    assert.match(result.stderr, /host/);
+  }
+  assert.throws(() => readFileSync(log), { code: "ENOENT" });
+});

@@ -29,6 +29,14 @@ CORRECTION_CUES = tasksource.CORRECTION_CUES
 _TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?)")
 
 
+def intake_id(host: str, payload: dict) -> str:
+    """Use the same identity for intake, crash recovery and legacy spool deletion."""
+    supplied = str(payload.get("session_id") or "").strip()
+    workspace = payload.get("workspace") or payload.get("project_root") or Path.cwd()
+    events = payload.get("events_path") or ""
+    return supplied or engine_store.sha256_text(f"{host}\0{events}\0{workspace}")[:16]
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -202,23 +210,8 @@ def context_from_payload(payload: dict) -> SessionContext:
         if text.strip():
             turns.append({"text": text, "corrective": corrective})
     signals = payload.get("signals") or {}
-    if not str(payload.get("session_id") or "").strip():
-        # C.4.1: without a host-provided id, derive a STABLE hash from the source
-        # coordinates so duplicate deliveries of the same session still dedupe (a
-        # time-based id would create two records and two jobs per repeat).
-        fallback = engine_store.sha256_text(
-            "\0".join(
-                [
-                    host,
-                    str(payload.get("events_path") or ""),
-                    str(payload.get("workspace") or payload.get("project_root") or ""),
-                ]
-            )
-        )[:16]
-    else:
-        fallback = str(payload.get("session_id"))
     return SessionContext(
-        session_id=fallback,
+        session_id=intake_id(host, payload),
         host=host,
         project_root=str(Path(payload.get("project_root") or payload.get("project") or ".").resolve()),
         workspace=str(Path(payload.get("workspace") or payload.get("project_root") or ".").resolve()),
@@ -644,6 +637,7 @@ def save_session(
     source_workspace: Path | None = None,
     session_workspace: Path | None = None,
     include_content: bool = True,
+    persist: bool = True,
 ) -> dict:
     """Persist a SessionRecord and its private workspace copy.
 
@@ -693,7 +687,8 @@ def save_session(
         "source": context.source,
         "created_at": _now(),
     }
-    store.write_record("sessions", context.session_id, record)
+    if persist:
+        store.write_record("sessions", context.session_id, record)
     return record
 
 

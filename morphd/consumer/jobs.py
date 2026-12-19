@@ -16,7 +16,14 @@ from .analyzer import Analyzer
 from .attention import AttentionManager
 from .budget import ConsumerBudget
 from .errors import ConsumerError
-from .session_import import SessionContext, _iso, ingest, save_session
+from .session_import import (
+    SessionContext,
+    _iso,
+    context_from_payload,
+    ingest,
+    intake_id,
+    save_session,
+)
 from .settings import ProjectManager, SettingsManager, effective_settings
 from .store import ConsumerStore
 
@@ -488,6 +495,13 @@ class JobRunner:
         self.store.append_log("job_enqueued", job_id=job_id, session_id=session.get("id"))
         return job
 
+    def _has_job(self, session: dict | None) -> bool:
+        if not session or not session.get("job_id"):
+            return False
+        job = self.store.read_record("jobs", str(session["job_id"]))
+        return bool(job and job.get("session_id") == session["id"]
+                    and job.get("host") == session["host"])
+
     def handle_session_end(
         self,
         context: SessionContext,
@@ -502,7 +516,7 @@ class JobRunner:
             self.attention.session_ended(context.session_id)
             return {"captured": False, "reason": "incognito", "session_id": context.session_id}
         existing = self.store.read_record("sessions", str(context.session_id))
-        if isinstance(existing, dict) and existing.get("job_id"):
+        if self._has_job(existing):
             self.attention.session_ended(context.session_id)
             return {
                 "captured": True,
@@ -610,11 +624,8 @@ class JobRunner:
         workspace = str(payload.get("workspace") or payload.get("project_root") or "")
         project_root = str(payload.get("project_root") or workspace)
         manual = bool(payload.get("manual"))
-        session_id = str(payload.get("session_id") or "").strip()
-        if not session_id:
-            # C.4.1: a missing id must stay stable across duplicate deliveries, so hash
-            # the source coordinates instead of using the current time.
-            session_id = engine_store.sha256_text(f"{host}\0{events_path}\0{workspace}")[:16]
+        session_id = intake_id(host, payload)
+        payload = {**payload, "session_id": session_id}
         ended_at = _iso(payload.get("ended_at")) or _now()
         started_at = _iso(payload.get("started_at")) or ""
         if not started_at:
@@ -634,7 +645,10 @@ class JobRunner:
             self.attention.session_ended(session_id)
             return {"captured": False, "reason": "incognito", "session_id": session_id}
         existing = self.store.read_record("sessions", session_id)
-        if isinstance(existing, dict) and existing.get("job_id"):
+        if self._has_job(existing) or (
+            existing and existing.get("ingest_state") == "pending" and existing.get("spool_path")
+            and not manual
+        ):
             self.attention.session_ended(session_id)
             return {
                 "captured": True,
@@ -715,12 +729,17 @@ class JobRunner:
                 "reason": "paused",
             }
         # 1) spool the raw payload first so nothing is lost if the host exits mid-request;
-        spool_path = self._spool_raw_session_end(host, payload)
+        spool_path = self._spool_raw_session_end(host, {
+            **payload, "ended_at": ended_at,
+        })
         # 2) pending stub SessionRecord (one record per session, immediate, tiny writes);
         stub = self._session_stub(host, payload, session_id, ended_at, started_at, project, settings)
         stub["spool_path"] = str(spool_path)
         # 3) idempotent enqueue; 4) return. Worker triage performs the full ingest.
         job = self.enqueue(stub, force=manual, deferred_ingest=True)
+        if stub.get("job_id") != job.get("id"):
+            # Another delivery won enqueue. Never leave a second raw copy behind.
+            spool_path.unlink(missing_ok=True)
         self.attention.session_ended(session_id)
         return {
             "captured": True,
@@ -801,41 +820,65 @@ class JobRunner:
         """
         if session.get("ingest_state") != "pending":
             return session
+        raw = {}
+        spool = None
+        if session.get("spool_path"):
+            path = Path(session["spool_path"])
+            if (path.parent == self.store.home / "spool" and path.name.startswith("ingest-")
+                    and path.suffix == ".json" and path.is_file() and not path.is_symlink()):
+                envelope = engine_store.read_json(path) or {}
+                payload = envelope.get("payload") or {}
+                if (payload.get("host") == session["host"]
+                        and intake_id(session["host"], payload) == session["id"]):
+                    raw, spool = payload, path
         context = ingest(
             host=str(session.get("host")),
             events_path=Path(str(session.get("events_path") or "")),
             workspace=Path(str(session.get("source_workspace") or session.get("workspace") or ".")),
             project_root=Path(str(session.get("project") or ".")),
-            end_reason=str(session.get("end_reason") or "unknown"),
+            end_reason=raw.get("end_reason") or (
+                session.get("end_reason") if session.get("end_reason") != "unknown" else None
+            ),
+            user_turns=raw.get("user_turns"),
         )
+        if raw.get("user_turns") and session["host"] != "codex":
+            supplied = context_from_payload(raw).user_turns
+            if supplied:
+                context.user_turns = supplied
+                context.signals["corrections"] = sum(t["corrective"] for t in supplied[1:])
         # The stub already fixed the idempotency identity (host + session id + end time);
         # the parsed context must not rewrite it.
         context.session_id = str(session.get("id"))
-        if not context.ended_at:
-            context.ended_at = str(session.get("ended_at") or _now())
+        context.started_at = _iso(raw.get("started_at")) or context.started_at or session["started_at"]
+        context.ended_at = _iso(raw.get("ended_at")) or session.get("ended_at") or context.ended_at
         crash = bool((session.get("signals") or {}).get("crash"))
-        completed = save_session(
-            self.store,
-            context,
-            source_workspace=Path(str(session.get("source_workspace") or session.get("workspace"))),
-            session_workspace=Path(str(session.get("workspace"))),
-            include_content=True,
-        )
-        completed["signals"] = {
-            **(completed.get("signals") or {}),
-            **({"crash": True} if crash else {}),
-        }
-        completed["status"] = "queued"
-        completed["job_id"] = job.get("id")
-        completed["ingest_state"] = "recorded"
-        completed["domain"] = str(session.get("domain") or completed.get("domain") or "general")
-        self.store.write_record("sessions", str(completed["id"]), completed)
-        spool_path = str(session.get("spool_path") or "")
-        if spool_path:
-            try:
-                Path(spool_path).unlink()
-            except OSError:
-                pass
+        with self.store.lock("session-intake"):
+            pending = self.store.read_record("sessions", context.session_id)
+            if (not pending or pending.get("job_id") != job["id"]
+                    or pending.get("ingest_state") != "pending" or not self._has_job(pending)):
+                raise ConsumerError("JOB_CANCELED", "会话已删除或发生变化。", "请刷新。")
+            completed = save_session(
+                self.store,
+                context,
+                source_workspace=Path(str(session.get("source_workspace") or session.get("workspace"))),
+                session_workspace=Path(str(session.get("workspace"))),
+                include_content=True,
+                persist=False,  # Publish content and the job link in one atomic write.
+            )
+            completed["signals"] = {
+                **(completed.get("signals") or {}),
+                **({"crash": True} if crash else {}),
+            }
+            completed["status"] = "queued"
+            completed["job_id"] = job.get("id")
+            completed["ingest_state"] = "recorded"
+            completed["domain"] = str(session.get("domain") or completed.get("domain") or "general")
+            self.store.write_record("sessions", str(completed["id"]), completed)
+            if spool:
+                try:
+                    spool.unlink()
+                except OSError:
+                    pass
         try:
             self.analyzer.candidates.observe_session(completed)
         except Exception as exc:
@@ -947,6 +990,9 @@ class JobRunner:
             else:
                 self._finish(job, session, result)
         except ConsumerError as exc:
+            if self.store.read_record("jobs", job_id) is None:
+                self._release_reservation(job)
+                return
             if exc.code == RESOURCE_LIMIT_CODE:
                 # FR-C3: resource ceilings are deterministic; fail visibly with the
                 # actionable error. The manual retry path (failed → queued) stays open.
@@ -975,6 +1021,9 @@ class JobRunner:
             else:
                 self._fail(job, exc, session=session)
         except Exception as exc:
+            if self.store.read_record("jobs", job_id) is None:
+                self._release_reservation(job)
+                return
             wrapped = ConsumerError("INTERNAL", f"分析失败：{exc}", "查看诊断信息或重试。")
             # An unexpected failure after the analyzer reserved budget must release that
             # reservation before the retry/failure transition, exactly like the
@@ -1001,7 +1050,9 @@ class JobRunner:
         """C.4.3: every persisted state write is validated against the shared table."""
         current = self.store.read_record("jobs", str(job_id))
         state = str(current.get("state")) if isinstance(current, dict) else ""
-        if not state or state == target:
+        if not state:
+            return False
+        if state == target:
             return True
         if target in ALLOWED_TRANSITIONS.get(state, set()):
             return True
@@ -1130,6 +1181,10 @@ class JobRunner:
         self._cancel.discard(str(job_id))
         job["updated_at"] = _now()
         self.store.write_record("jobs", job_id, job)
+        session = self.store.read_record("sessions", str(job.get("session_id")))
+        if session and session.get("job_id") == job_id:
+            session["status"] = "queued"
+            self.store.write_record("sessions", session["id"], session)
         self._push(job_id)
         self.store.append_log("job_retry", job_id=job_id)
         return job

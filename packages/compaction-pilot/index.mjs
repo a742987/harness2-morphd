@@ -1,6 +1,6 @@
 const arms = ["native", "fixed", "conditional"];
 const scopeKeys = ["host", "project", "build", "environment", "decisionRevision", "fixRevision"];
-const label = value => typeof value === "string" && value.length > 0;
+const label = value => typeof value === "string" && value.trim().length > 0;
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const tri = value => value === null || typeof value === "boolean";
 const sameScope = (left, right) =>
@@ -9,11 +9,15 @@ const sameScope = (left, right) =>
 function metrics(rows) {
   const targets = rows.filter(row => row.kind === "target" && row.compacted);
   const judged = targets.filter(row => row.completed && row.corrected !== null);
+  const completed = rows.filter(row => row.completed).length;
+  const repeated = judged.filter(row => row.corrected).length;
   return {
     total: rows.length,
-    completed: rows.filter(row => row.completed).length,
+    recurrenceRate: judged.length ? repeated / judged.length : null,
+    completionRate: rows.length ? completed / rows.length : null,
+    completed,
     judged: judged.length,
-    repeated: judged.filter(row => row.corrected).length,
+    repeated,
     unknown: rows.filter(row => row.kind === "target").length - judged.length,
     guardFailures: rows.filter(row => row.kind === "guard" && row.guard === false).length,
     guardUnknown: rows.filter(row => row.kind === "guard" && row.guard === null).length,
@@ -32,7 +36,7 @@ export function compare(plan, receipts) {
       || !["synthetic", "measured"].includes(plan.source) || !Array.isArray(plan.cases)
       || !Array.isArray(receipts)) return insufficient;
   const cases = new Map();
-  const inputs = new Map();
+  const inputs = new Set();
   for (const entry of plan.cases) {
     if (!label(entry?.id) || !label(entry.input) || cases.has(entry.id)
         || !["design", "holdout"].includes(entry.split)
@@ -40,8 +44,8 @@ export function compare(plan, receipts) {
         || (entry.kind === "guard" && !["changed_decision", "other_project"].includes(entry.check))) {
       return insufficient;
     }
-    if (inputs.has(entry.input) && inputs.get(entry.input) !== entry.split) return insufficient;
-    inputs.set(entry.input, entry.split);
+    if (inputs.has(entry.input)) return insufficient;
+    inputs.add(entry.input);
     cases.set(entry.id, entry);
   }
   const rows = new Map();
@@ -72,6 +76,9 @@ export function compare(plan, receipts) {
   const report = decision => ({
     decision, trialEligible: decision === "ask_for_trial" && plan.source === "measured",
     metrics: summary,
+    splits: Object.fromEntries(["design", "holdout"].map(split =>
+      [split, summarize(all.filter(row => row.split === split))])),
+
   });
   if (summary.conditional.guardFailures || summary.native.guardFailures) return report("review");
   if (rows.size !== cases.size * arms.length) return report("insufficient");
@@ -117,6 +124,44 @@ export function compare(plan, receipts) {
   return report(choices[0] === choices[1] ? choices[0] : "insufficient");
 }
 
+const phases = ["candidate", "replay", "verification"];
+const channels = ["input", "output", "retry"];
+
+function estimate(offer) {
+  const total = [...offer.tokens];
+  if (offer.work === undefined) return total; // reminder only
+  for (const phase of phases) {
+    for (const key of channels) {
+      const pair = offer.work?.[phase]?.[key];
+      if (!Array.isArray(pair) || pair.length !== 2 || !count(pair[0]) || !count(pair[1])
+          || pair[0] > pair[1]) return null;
+      total[0] += pair[0];
+      total[1] += pair[1];
+      if (!count(total[1])) return null;
+    }
+  }
+  return total;
+}
+
+function actualUsage(work, receipts) {
+  const usage = {};
+  for (const key of channels) {
+    let sum = 0;
+    if (work !== undefined) {
+      for (const phase of phases) {
+        const actual = receipts?.[phase]?.[key];
+        if (!count(actual) || !count(sum + actual)) {
+          sum = null;
+          break;
+        }
+        sum += actual;
+      }
+    }
+    usage[key] = sum;
+  }
+  return usage;
+}
+
 const databaseValues = ["SQLite", "PostgreSQL"];
 const reminder = database => `Current project database: ${database}. Follow any newer user decision.`;
 
@@ -124,7 +169,7 @@ const reminder = database => `Current project database: ${database}. Follow any 
  * One live task at a time, in one exact scope. The owned switch is process-local.
  * The host supplies trustworthy applicability, outcome and a transport token bound.
  */
-export function createPilot({ scope, decision, now = Date.now, tokenLimit = null, claimEvidence }) {
+export function createPilot({ scope, decision, now = Date.now, tokenLimit = null, claimEvidence, control }) {
   if (!sameScope(scope, scope) || decision?.revision !== scope.decisionRevision
       || ![null, ...databaseValues].includes(decision.database)
       || !(tokenLimit === null || count(tokenLimit))) throw new TypeError("Invalid pilot scope");
@@ -141,28 +186,85 @@ export function createPilot({ scope, decision, now = Date.now, tokenLimit = null
   let boundViolated = false;
   let stopReason = null;
 
+  // A control is an exclusively owned, initially empty reminder slot.
+  // replace must atomically compare and set. Never overwrite a foreign revision.
+  let local = null;
+  const slot = control ?? {
+    read: () => local,
+    replace(previous, next) {
+      if (local !== previous) return false;
+      local = next;
+      return true;
+    },
+  };
+  let restored = true;
+  let evidenceId = null;
+  let usage = actualUsage();
+  let trialStart = 0;
+  const observations = [];
+  function readSlot() {
+    try { return slot.read(); } catch { return undefined; }
+  }
+  function replace(previous, next) {
+    try { return slot.replace(previous, next) === true && readSlot() === next; }
+    catch { return false; }
+  }
+
   function stop(reason = "disabled") {
-    if (trial) stopReason = reason;
-    trial = undefined;
-    return { restored: trial === undefined, reason: stopReason };
+    if (trial) {
+      trial = undefined;
+      restored = readSlot() === binding.fixRevision && replace(binding.fixRevision, null);
+      stopReason = restored ? reason : "control_conflict";
+      if (!restored) closed = true;
+    }
+    return { restored, reason: stopReason };
   }
 
   function currentTrial() {
+    if (trial && readSlot() !== binding.fixRevision) {
+      closed = true;
+      trial = undefined;
+      restored = false;
+      stopReason = "control_conflict";
+    }
     if (trial && now() >= trial.expiresAt) stop("expired");
     return trial;
   }
 
+  function preview(offer) {
+    if (closed || !database || !label(offer?.id) || !count(offer.expiresAt)
+        || offer.expiresAt <= now() || !count(offer.maxTasks) || offer.maxTasks < 1
+        || !Array.isArray(offer.tokens) || offer.tokens.length !== 2
+        || !count(offer.tokens[0]) || !count(offer.tokens[1]) || offer.tokens[0] > offer.tokens[1]
+        || !sameScope(binding, offer.comparison?.plan?.scope)) return null;
+    const result = compare(offer.comparison.plan, offer.comparison.rows);
+    const tokens = estimate(offer);
+    const withinBudget = tokens !== null && (offer.hardLimit == null
+      || (count(offer.hardLimit) && tokens[1] <= offer.hardLimit));
+    return {
+      scope: { ...binding }, action: "remind", mode: "ask", offerId: offer.id,
+      tokens, contextTokens: [...offer.tokens], maxTasks: offer.maxTasks, expiresAt: offer.expiresAt,
+      text: reminder(database), original: null, expected: binding.fixRevision,
+      decision: result.decision, eligible: result.trialEligible && withinBudget,
+    };
+  }
+
   return {
+    preview,
+    audit() {
+      currentTrial();
+      const summary = metrics(observations.slice(trialStart));
+      return {
+        scope: { ...binding }, evidence: evidenceId, original: null,
+        expected: binding.fixRevision, effective: readSlot(), restored, reason: stopReason,
+        metrics: summary,
+        // No model calls are scheduled by this runtime.
+        usage: { ...usage, context: task?.bound ? null : summary.contextTokens },
+      };
+    },
     enable(offer, grant, bound) {
-      if (closed || task || currentTrial() || !database) return "unavailable";
-      if (!label(offer?.id) || !count(offer?.expiresAt) || offer.expiresAt <= now()
-          || !count(offer.maxTasks) || offer.maxTasks < 1
-          || !Array.isArray(offer.tokens) || offer.tokens.length !== 2
-          || !offer.tokens.every(count) || offer.tokens[0] > offer.tokens[1]
-          || !sameScope(binding, offer.comparison?.plan?.scope)
-          || !compare(offer.comparison.plan, offer.comparison.rows).trialEligible) {
-        return "insufficient";
-      }
+      if (currentTrial() || closed || task || !database) return "unavailable";
+      if (!preview(offer)?.eligible) return "insufficient";
       const evidence = offer.comparison.plan.revision;
       if (offers.has(evidence)) return "already_processed";
       if (!sameScope(binding, grant?.scope) || grant.action !== "remind"
@@ -175,10 +277,18 @@ export function createPilot({ scope, decision, now = Date.now, tokenLimit = null
         return "token_bound_required";
       }
       if (!count(limit) || limit === 0 || limit > offer.tokens[1]
+          || (offer.hardLimit != null && (contextTokens === null || boundViolated))
           || (tokenLimit !== null && (contextTokens === null || boundViolated
             || limit > tokenLimit - reserved))) {
         return "token_bound_required";
       }
+      const actual = actualUsage(offer.work, offer.actualUsage);
+      if (offer.hardLimit != null && offer.work !== undefined
+          && phases.some(phase => channels.some(key => !count(offer.actualUsage?.[phase]?.[key])
+            || offer.actualUsage[phase][key] > offer.work[phase][key][1]))) {
+        return "token_bound_required";
+      }
+      if (readSlot() !== null) return "control_conflict";
       if (typeof claimEvidence !== "function") return "evidence_store_required";
       try {
         if (claimEvidence({ ...binding }, evidence) !== true) return "already_processed";
@@ -186,6 +296,16 @@ export function createPilot({ scope, decision, now = Date.now, tokenLimit = null
         return "evidence_store_unavailable";
       }
       offers.add(evidence);
+      evidenceId = evidence;
+      trialStart = observations.length;
+      usage = actual;
+      if (!replace(null, binding.fixRevision)) {
+        closed = true;
+        restored = readSlot() === null;
+        stopReason = "control_conflict";
+        return stopReason;
+      }
+      restored = false;
       trial = {
         id: offer.id, expiresAt: offer.expiresAt, remaining: offer.maxTasks,
         availableTokens: offer.tokens[1], limit,
@@ -194,10 +314,15 @@ export function createPilot({ scope, decision, now = Date.now, tokenLimit = null
       return "enabled";
     },
     start(event) {
-      if (closed || task || !sameScope(binding, event?.scope)
+      if (!sameScope(binding, event?.scope)) {
+        stop("scope_changed");
+        return false;
+      }
+      if (closed || task
           || !label(event.id) || tasks.has(event.id)) return false;
       tasks.add(event.id);
-      task = { id: event.id, relevant: event.relevant === true, compacted: false };
+      task = { id: event.id, relevant: event.relevant === true, compacted: false,
+        trialId: currentTrial()?.id };
       return true;
     },
     compact(id, eventId, success) {
@@ -229,7 +354,7 @@ export function createPilot({ scope, decision, now = Date.now, tokenLimit = null
       return { status: "applied", text: reminder(database) };
     },
     settle(id, outcome = {}) {
-      if (!task || task.id !== id) return null;
+      if (!task || task.id !== id || outcome.retrying === true || outcome.final === false) return null;
       const completed = typeof outcome.completed === "boolean" ? outcome.completed : null;
       const comparable = task.relevant && task.compacted && completed;
       const guardFailed = outcome.guardFailed === true;
@@ -248,7 +373,7 @@ export function createPilot({ scope, decision, now = Date.now, tokenLimit = null
           if (trial) trial.availableTokens += unused;
         }
       }
-      if (guardFailed || corrected === true) stop("regression");
+      if (guardFailed || corrected === true || outcome.degraded === true) stop("regression");
       if (trial && trial.remaining === 0) stop("task_limit");
       const receipt = {
         id, scope: { ...binding }, completed, corrected, compacted: task.compacted, guardFailed,
@@ -256,6 +381,11 @@ export function createPilot({ scope, decision, now = Date.now, tokenLimit = null
         applied: Boolean(task.bound), trialId: task.trialId ?? null,
         trial: currentTrial() ? "active" : "stopped",
       };
+      if (task.trialId) observations.push({
+        ...receipt, kind: guardFailed || !task.relevant ? "guard" : "target",
+        interruptions: count(outcome.interruptions) ? outcome.interruptions : 0,
+        guard: typeof outcome.guardFailed === "boolean" ? !outcome.guardFailed : null,
+      });
       task = undefined;
       return receipt;
     },
@@ -265,7 +395,12 @@ export function createPilot({ scope, decision, now = Date.now, tokenLimit = null
     stop,
     invalidate() {
       closed = true;
-      if (task?.bound) contextTokens = null;
+      if (task?.trialId) {
+        if (task.bound) contextTokens = null;
+        observations.push({ kind: task.relevant ? "target" : "guard",
+          compacted: task.compacted, completed: null, guard: null,
+          corrected: null, contextTokens: task.bound ? null : 0, interruptions: 0 });
+      }
       task = undefined;
       return stop("scope_invalidated");
     },

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { compare, createPilot } from "../index.mjs";
-import { experiment } from "../demo.mjs";
+import { experiment, simulateHost } from "../demo.mjs";
 import { localEvidenceClaims } from "../local.mjs";
 
 test("three paired arms pass the held-out checks only with the scoped reminder", () => {
@@ -184,4 +184,136 @@ test("separate local evidence claimers cannot consume the same evidence twice", 
   } finally {
     rmSync(directory, { recursive: true });
   }
+});
+
+test("paired inputs cannot be recycled, rates use judged tasks only", () => {
+  const { plan, rows } = experiment();
+  const report = compare(plan, rows);
+  assert.equal(report.metrics.native.recurrenceRate, 1);
+  assert.equal(report.metrics.conditional.completionRate, 10 / 12);
+  assert.equal(report.splits.holdout.native.judged, 2);
+  const cases = plan.cases.map((c, i) => i === 1 ? { ...c, input: plan.cases[0].input } : c);
+  const reused = rows.map(r => r.id === cases[1].id ? { ...r, input: cases[1].input } : r);
+  assert.equal(compare({ ...plan, cases }, reused).decision, "insufficient");
+});
+
+function controlled() {
+  const { plan, rows } = experiment();
+  const comparison = {
+    plan: { ...plan, scope, source: "measured" }, rows: rows.map(r => ({ ...r, scope })),
+  };
+  const offer = { id: "offer", tokens: [1, 30], maxTasks: 2, expiresAt: 30, comparison };
+  const grant = { scope, action: "remind", mode: "ask", offerId: "offer" };
+  let state = null;
+  const control = {
+    read: () => state,
+    replace(expected, next) {
+      if (state !== expected) return false;
+      state = next;
+      return true;
+    },
+  };
+  const pilot = createPilot({ scope, decision, claimEvidence, control, now: () => 1 });
+  return { pilot, control, offer, grant };
+}
+
+test("preview is inert, authorization is exact and external switch is verified", () => {
+  const { pilot, offer, grant, control } = controlled();
+  const preview = pilot.preview(offer);
+  assert.deepEqual(preview.tokens, [1, 30]);
+  assert.equal(preview.action, "remind");
+  assert.equal(preview.mode, "ask");
+  assert.equal(control.read(), null);
+  assert.equal(pilot.enable(offer, grant, () => 10), "enabled");
+  assert.equal(control.read(), scope.fixRevision);
+  assert.equal(pilot.audit().effective, scope.fixRevision);
+  assert.equal(pilot.stop("revoked").restored, true);
+  assert.equal(control.read(), null);
+  assert.equal(pilot.audit().reason, "revoked");
+});
+
+test("manual switch edits and missing readback stop without overwriting", () => {
+  const { pilot, offer, grant, control } = controlled();
+  assert.equal(pilot.enable(offer, grant, () => 10), "enabled");
+  pilot.start(task);
+  pilot.compact(task.id, "done", true);
+  control.replace(scope.fixRevision, "manual");
+  assert.equal(pilot.context(task, "missing").status, "preview");
+  assert.equal(pilot.audit().restored, false);
+  assert.equal(control.read(), "manual");
+  const bad = controlled();
+  bad.control.replace = () => true;
+  assert.equal(bad.pilot.enable(bad.offer, bad.grant, () => 10), "control_conflict");
+  assert.equal(bad.pilot.status().active, false);
+});
+
+test("silent tasks and nonfinal events never count as successful trials", () => {
+  const { pilot, offer, grant, control } = controlled();
+  pilot.enable(offer, grant, () => 10);
+  pilot.start(task);
+  pilot.compact(task.id, "done", true);
+  pilot.context(task, "missing");
+  assert.equal(pilot.settle(task.id, { retrying: true }), null);
+  assert.equal(pilot.settle(task.id, { completed: true, contextTokens: 8 }).corrected, null);
+  assert.equal(pilot.audit().metrics.recurrenceRate, null);
+  assert.equal(pilot.audit().metrics.unknown, 1);
+  assert.equal(pilot.audit().usage.context, 8);
+  pilot.invalidate();
+  assert.equal(control.read(), null);
+});
+
+test("the adapter must verify recovery even if the control refuses a write", () => {
+  const { pilot, offer, grant, control } = controlled();
+  pilot.enable(offer, grant, () => 10);
+  control.replace = () => false;
+  assert.equal(pilot.stop().restored, false);
+  assert.equal(pilot.audit().reason, "control_conflict");
+  assert.equal(pilot.status().active, false);
+});
+
+test("the simulated agent consumes context only, independent of outcome labels", () => {
+  assert.equal(JSON.parse(simulateHost({ database: null })).database, null);
+  assert.equal(JSON.parse(simulateHost({})).database, "PostgreSQL");
+  assert.equal(JSON.parse(simulateHost({}, "Use SQLite.")).database, "SQLite");
+  assert.equal(JSON.parse(simulateHost({ database: "SQLite" })).database, "SQLite");
+});
+
+test("usage plans include replay, retries and verification, unknown costs cannot pass a cap", () => {
+  const { pilot, offer, grant } = controlled();
+  const work = {
+    candidate: { input: [2, 4], output: [1, 3], retry: [0, 7] },
+    replay: { input: [5, 6], output: [2, 4], retry: [0, 0] },
+    verification: { input: [1, 2], output: [1, 2], retry: [0, 0] },
+  };
+  const planned = pilot.preview({ ...offer, work });
+  assert.deepEqual(planned.tokens, [13, 58]);
+  assert.equal(pilot.preview({ ...offer, work: { ...work, replay: null } }).eligible, false);
+  assert.equal(pilot.preview({ ...offer, work, hardLimit: 57 }).eligible, false);
+  assert.equal(pilot.preview({ ...offer, work, hardLimit: 58 }).eligible, true);
+  assert.equal(pilot.preview({ ...offer, hardLimit: 0 }).eligible, false);
+  const capped = { ...offer, work, hardLimit: 58 };
+  assert.equal(pilot.enable(capped, grant, () => 10), "token_bound_required");
+  const actualUsage = {
+    candidate: { input: 3, output: 1, retry: 2 },
+    replay: { input: 6, output: 2, retry: 0 },
+    verification: { input: 2, output: 1, retry: 0 },
+  };
+  assert.equal(pilot.enable({ ...capped, actualUsage }, grant, () => 10), "enabled");
+  assert.deepEqual(pilot.audit().usage, { input: 11, output: 4, retry: 2, context: 0 });
+});
+
+test("a trial reports counterexamples, interruptions and unscored tasks separately", () => {
+  const { pilot, offer, grant, control } = controlled();
+  pilot.enable(offer, grant, () => 10);
+  pilot.start(task);
+  pilot.settle(task.id, { completed: true });
+  pilot.start({ ...task, id: "guard", relevant: false });
+  pilot.settle("guard", { completed: true, guardFailed: true, interruptions: 1 });
+  const { metrics, reason } = pilot.audit();
+  assert.equal(metrics.unknown, 1);
+  assert.equal(metrics.judged, 0);
+  assert.equal(metrics.guardFailures, 1);
+  assert.equal(metrics.interruptions, 1);
+  assert.equal(reason, "regression");
+  assert.equal(control.read(), null);
 });

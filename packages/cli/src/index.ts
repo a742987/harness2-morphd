@@ -349,14 +349,21 @@ function cmdUpdate(args: string[]): number {
 
 function cmdUninstall(args: string[]): number {
   assertNode();
-  const engine = resolveEngine();
   const { home, rest } = homeArgs(args);
-  const deleteData = rest.includes("--delete-data");
-  const hostIndex = rest.indexOf("--host");
   const hosts: string[] = [];
-  if (hostIndex >= 0 && rest[hostIndex + 1]) {
-    hosts.push(rest[hostIndex + 1]);
-  } else {
+  let deleteData = false;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === "--delete-data" && !deleteData) {
+      deleteData = true;
+    } else if (rest[i] === "--host" && !hosts.length &&
+        ["dsh", "claude-code", "codex"].includes(rest[i + 1])) {
+      hosts.push(rest[++i]);
+    } else {
+      fail("Usage: uninstall [--host dsh|claude-code|codex] [--delete-data]", "INVALID_ARGUMENT");
+    }
+  }
+  const engine = resolveEngine();
+  if (!hosts.length) {
     const install = readInstall(effectiveHome(home));
     for (const item of install?.hosts || []) hosts.push(item.host);
   }

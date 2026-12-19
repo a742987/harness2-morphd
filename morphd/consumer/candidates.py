@@ -72,6 +72,10 @@ class CandidateManager:
     def apply(self, candidate_id: str, *, confirm: bool = False, automatic: bool = False) -> dict:
         if not confirm:
             raise ConsumerError("INVALID_REQUEST", "应用前需要确认。", "在建议卡片上点击“应用”。")
+        with self.store.lock("harness-apply"):
+            return self._apply_locked(candidate_id, automatic)
+
+    def _apply_locked(self, candidate_id: str, automatic: bool) -> dict:
         candidate = self.get(candidate_id)
         if candidate.get("state") not in ("needs_apply",):
             raise ConsumerError(
@@ -134,33 +138,40 @@ class CandidateManager:
         # taken outside the lock let a losing concurrent applier restore its own
         # pre-apply state after the winner had already written — silently reverting the
         # winner's harness files on the APPLY_CONFLICT rollback path.
-        with self.store.lock("harness-apply"):
-            snapshot = self.snapshots.create(
-                kind=candidate["host"],
-                project_root=candidate["project"],
-                reason="apply",
-                candidate_id=candidate_id,
+        snapshot = self.snapshots.create(
+            kind=candidate["host"],
+            project_root=candidate["project"],
+            reason="apply",
+            candidate_id=candidate_id,
+        )
+        snapshot["entries"] = [e for e in snapshot["entries"] if e["rel"] in changed]
+        candidate["added_files"] = sorted(set(changed) - {e["rel"] for e in snapshot["entries"]})
+        try:
+            # C.4.4: re-verify each target's pre-image INSIDE the write lock against the
+            # candidate's base content, closing the check-vs-write TOCTOU window.
+            expected_hashes = {
+                rel: engine_store.sha256_text(base_tree.get(rel) or "") for rel in changed
+            }
+            self.hosts.apply_tree(
+                candidate["host"],
+                changed,
+                project_root=candidate.get("project"),
+                expected_hashes=expected_hashes,
+                lock_name=None,
             )
-            try:
-                # C.4.4: re-verify each target's pre-image INSIDE the write lock against the
-                # candidate's base content, closing the check-vs-write TOCTOU window.
-                expected_hashes = {
-                    rel: engine_store.sha256_text(base_tree.get(rel) or "") for rel in changed
-                }
-                self.hosts.apply_tree(
-                    candidate["host"],
-                    changed,
-                    project_root=candidate.get("project"),
-                    expected_hashes=expected_hashes,
-                    lock_name=None,
-                )
-            except Exception:
-                # snapshots.restore only rewrites files captured before apply; candidate-
-                # ADDED files must be unlinked here too or a rejected payload stays on disk
-                # while the record claims the change was auto-reverted.
-                self.snapshots.restore(snapshot, take_lock=False)
-                self._remove_added_files(candidate, snapshot, changed)
-                raise
+        except Exception:
+            # snapshots.restore only rewrites files captured before apply; candidate-
+            # ADDED files must be unlinked here too or a rejected payload stays on disk
+            # while the record claims the change was auto-reverted.
+            # Never undo a pre-image conflict on a file we did not write.
+            owned = []
+            for entry in snapshot["entries"]:
+                target = Path(entry["path"])
+                if target.is_file() and _decode_harness_text(target.read_bytes()) == changed[entry["rel"]]:
+                    owned.append(entry)
+            self.snapshots.restore({**snapshot, "entries": owned}, take_lock=False)
+            self._remove_added_files(candidate, snapshot, changed)
+            raise
         current_after = self.current_tree(candidate)
         # C.4.4 hard condition #1 producer: re-scan the harness as it now exists on disk.
         # If the applied state fails the same policy the stored candidate passed, something
@@ -173,9 +184,8 @@ class CandidateManager:
             appetite_name=effective.get("change_appetite", "conservative"),
         )
         if not post.ok:
-            with self.store.lock("harness-apply"):
-                self.snapshots.restore(snapshot, take_lock=False)
-                self._remove_added_files(candidate, snapshot, changed)
+            self.snapshots.restore(snapshot, take_lock=False)
+            self._remove_added_files(candidate, snapshot, changed)
             trial = dict(candidate.get("trial") or {})
             observed = list(trial.get("observed") or [])
             observed.append(
@@ -210,6 +220,8 @@ class CandidateManager:
                 "查看安全原因；这条建议已自动回滚。",
                 details={"reason": "security_failed", "violations": post.violations[:10]},
             )
+        if any(current_after.get(rel) != text for rel, text in changed.items()):
+            raise ConsumerError("APPLY_CONFLICT", "写入后的内容与建议不一致。", "请核对文件与快照。")
         applied_hash = tree_digest(current_after)
         baseline = self.baseline(candidate)
         candidate.update(
@@ -218,6 +230,11 @@ class CandidateManager:
                 "applied_at": _now(),
                 "snapshot_id": snapshot["id"],
                 "applied_hash": applied_hash,
+                "applied_bytes": {
+                    rel: engine_store.sha256_file(self.hosts.target_for(
+                        candidate["host"], rel, project_root=candidate["project"]
+                    )) for rel in changed
+                },
                 "applied_files": {
                     rel: engine_store.sha256_text(text) for rel, text in changed.items()
                 },
@@ -273,7 +290,12 @@ class CandidateManager:
     def revert(self, candidate_id: str, *, confirm: bool = False, reason: str = "manual") -> dict:
         if not confirm:
             raise ConsumerError("INVALID_REQUEST", "撤销前需要确认。", "在历史页点击“撤销”。")
-        candidate = self.get(candidate_id)
+        with self.store.lock("harness-apply"):
+            candidate = self.get(candidate_id)
+            self._undo_locked([candidate], reason)
+            return candidate
+
+    def _validate_undo(self, candidate: dict, reason: str) -> dict:
         if candidate.get("state") not in ("applied", "trial", "kept"):
             raise ConsumerError("INVALID_STATE", "这条建议没有处于可撤销状态。", "刷新页面。")
         settings = self.settings_manager.load()
@@ -294,59 +316,100 @@ class CandidateManager:
         if not snapshot_id:
             raise ConsumerError("NOT_FOUND", "没有找到这条建议的快照。", "无法安全撤销。")
         snapshot = self.snapshots.get(snapshot_id)
-        applied_files = dict(candidate.get("applied_files") or {})
-        for rel, expected in applied_files.items():
-            target = self.hosts.target_for(candidate["host"], rel, project_root=candidate.get("project"))
-            if not target.is_file():
+        if (snapshot.get("host") != candidate["host"]
+                or Path(snapshot["project"]) != Path(candidate["project"])
+                or snapshot.get("candidate_id") not in (None, candidate["id"])):
+            raise ConsumerError("APPLY_CONFLICT", "快照与当前建议不匹配。", "请检查项目和宿主。")
+        return snapshot
+
+    def _undo_locked(self, candidates: list[dict], reason: str) -> str:
+        """Preflight the entire newest-to-oldest chain before changing any files."""
+        pairs = [(c, self._validate_undo(c, reason)) for c in candidates]
+        pairs.sort(key=lambda pair: (pair[1]["created_at"], pair[1].get("created_ns", 0)),
+                   reverse=True)
+        before: dict[Path, bytes] = {}
+        planned: dict[Path, bytes | None] = {}
+
+        def conflict(path):
+            return ConsumerError("APPLY_CONFLICT", f"{path} 已被修改、删除或无法核验。",
+                                 "保留当前文件，请检查差异后手动恢复。")
+
+        for candidate, snapshot in pairs:
+            entries = {e["rel"]: e for e in snapshot["entries"]}
+            applied = candidate.get("applied_files") or {}
+            if not applied:
+                raise conflict(candidate["id"])
+            for rel, expected in applied.items():
+                target = self.hosts.target_for(candidate["host"], rel, project_root=candidate["project"])
+                if target not in planned:
+                    if not target.is_file():
+                        raise conflict(target)
+                    before[target] = target.read_bytes()
+                data = planned.get(target, before[target])
+                if data is None:
+                    raise conflict(target)
+                digest = (candidate.get("applied_bytes") or {}).get(rel)
+                if digest:
+                    if engine_store.sha256_bytes(data) != digest:
+                        raise conflict(target)
+                elif engine_store.sha256_text(_decode_harness_text(data)) != expected:
+                    legacy = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                    if engine_store.sha256_text(legacy) != expected:
+                        raise conflict(target)
+                if rel in entries:
+                    entry = entries[rel]
+                    backup = Path(entry["backup_path"])
+                    if Path(entry["path"]) != target or not backup.is_file():
+                        raise conflict(target)
+                    original = backup.read_bytes()
+                    if engine_store.sha256_bytes(original) != snapshot["hashes"].get(rel):
+                        raise conflict(target)
+                    planned[target] = original
+                elif rel in candidate.get("added_files", []):
+                    planned[target] = None
+                else:
+                    raise conflict(target)
+        written = []
+        try:
+            for target, data in planned.items():
+                if not target.is_file() or target.read_bytes() != before[target]:
+                    raise conflict(target)
+                if data is None:
+                    target.unlink()
+                else:
+                    engine_store.atomic_write_bytes(target, data)
+                written.append(target)
+                if (target.exists() if data is None else target.read_bytes() != data):
+                    raise conflict(target)
+        except (OSError, ConsumerError) as exc:
+            # Compensate only writes that still match this operation.
+            unresolved = []
+            for path in reversed(written):
+                try:
+                    if path.is_symlink() or (path.read_bytes() if path.exists() else None) != planned[path]:
+                        unresolved.append(str(path))
+                        continue
+                    engine_store.atomic_write_bytes(path, before[path])
+                    if path.read_bytes() != before[path]:
+                        unresolved.append(str(path))
+                except OSError:
+                    unresolved.append(str(path))
+            raise ConsumerError(
+                "APPLY_CONFLICT", "恢复中断，未确认全部文件已还原。",
+                "检查文件权限、当前内容和快照后重试。",
+                details={"unresolved": unresolved},
+            ) from exc
+        for candidate, snapshot in pairs:
+            if candidate.get("_snapshot_only"):
+                snapshot.pop("undo", None)
+                self.store.write_record("snapshots", snapshot["id"], snapshot)
                 continue
-            current = engine_store.sha256_text(_decode_harness_text(target.read_bytes()))
-            if current != expected:
-                # Legacy candidates stored the utf-8/replace + universal-newline hash.
-                current = engine_store.sha256_text(
-                    target.read_text(encoding="utf-8", errors="replace")
-                )
-            if current != expected:
-                raise ConsumerError(
-                    "APPLY_CONFLICT",
-                    f"{rel} 在应用后被手动修改过，撤销会覆盖你的改动。",
-                    "先备份或提交该文件，再撤销。",
-                )
-        # Restore only the files this candidate touched. Restoring every file captured by
-        # the snapshot would silently overwrite unrelated user edits made after apply.
-        target_rels = set(applied_files) | set(candidate.get("added_files", []) or [])
-        filtered = {
-            **snapshot,
-            "entries": [
-                entry
-                for entry in snapshot.get("entries", [])
-                if str(entry.get("rel")) in target_rels
-            ],
-        }
-        with self.store.lock("harness-apply"):
-            self.snapshots.restore(filtered, take_lock=False)
-            # Removing added files INSIDE the same critical section closes the window where a
-            # concurrent apply could write between the restore and the unlink.
-            for rel in candidate.get("added_files", []) or []:
-                target = self.hosts.target_for(candidate["host"], rel, project_root=candidate.get("project"))
-                expected = (candidate.get("candidate_tree") or {}).get(rel)
-                if target.is_file() and expected is not None:
-                    if engine_store.sha256_text(target.read_text(encoding="utf-8", errors="replace")) == engine_store.sha256_text(expected):
-                        try:
-                            target.unlink()
-                        except OSError:
-                            pass
-        candidate.update(
-            {
-                "state": "reverted",
-                "reverted_at": _now(),
-                "revert_reason": reason,
-                "trial": {**(candidate.get("trial") or {}), "ended_at": _now()},
-            }
-        )
-        self.store.write_record("candidates", candidate_id, candidate)
-        self._sync_job(candidate)
-        self.store.append_log("candidate_reverted", candidate_id=candidate_id, reason=reason)
-        return candidate
+            candidate.update(state="reverted", reverted_at=_now(), revert_reason=reason,
+                             trial={**(candidate.get("trial") or {}), "ended_at": _now()})
+            self.store.write_record("candidates", candidate["id"], candidate)
+            self._sync_job(candidate)
+            self.store.append_log("candidate_reverted", candidate_id=candidate["id"], reason=reason)
+        return pairs[-1][1]["id"]
 
     def feedback(self, candidate_id: str, reason: str, *, note: str = "", kind: str = "") -> dict:
         reasons = {
@@ -635,27 +698,26 @@ class CandidateManager:
         if not confirm:
             raise ConsumerError("INVALID_REQUEST", "恢复原始 harness 前需要确认。", "在设置中点击确认。")
         project = ProjectManager(self.store).for_root(Path(project_root))
-        manifest = self.snapshots.first_for_project(project["id"])
-        if manifest is None:
-            raise ConsumerError("NOT_FOUND", "还没有 morphd 改动前的快照。", "无需恢复，或手动检查 harness。")
-        self.snapshots.restore(manifest)
-        for candidate in self.list(state="kept") + self.list(state="trial") + self.list(state="applied"):
-            if candidate.get("project_id") != project["id"]:
-                continue
-            for rel in candidate.get("added_files", []) or []:
-                target = self.hosts.target_for(host, rel, project_root=project_root)
-                expected = (candidate.get("candidate_tree") or {}).get(rel)
-                if target.is_file() and expected and target.read_text(encoding="utf-8", errors="replace") == expected:
-                    try:
-                        target.unlink()
-                    except OSError:
-                        pass
-            candidate["state"] = "reverted"
-            candidate["reverted_at"] = _now()
-            candidate["revert_reason"] = "restore_original"
-            self.store.write_record("candidates", str(candidate["id"]), candidate)
+        with self.store.lock("harness-apply"):
+            active = [
+                c for c in self.list(project_id=project["id"])
+                if c.get("host") == host and c.get("state") in ("kept", "trial", "applied")
+                and Path(c["project"]) == Path(project_root).resolve()
+            ]
+            for snapshot in self.store.list_records("snapshots"):
+                if (snapshot.get("undo") and snapshot.get("host") == host
+                        and snapshot.get("project_id") == project["id"]
+                        and Path(snapshot["project"]) == Path(project_root).resolve()):
+                    active.append({
+                        **snapshot["undo"], "_snapshot_only": True, "state": "applied",
+                        "host": host, "project": snapshot["project"], "id": snapshot["candidate_id"],
+                        "snapshot_id": snapshot["id"],
+                    })
+            if not active:
+                raise ConsumerError("NOT_FOUND", "此宿主没有可恢复的改动。", "无需恢复。")
+            snapshot_id = self._undo_locked(active, "restore_original")
         self.store.append_log("restore_original", host=host, project_id=project["id"])
-        return {"ok": True, "snapshot_id": manifest["id"], "project_id": project["id"]}
+        return {"ok": True, "snapshot_id": snapshot_id, "project_id": project["id"]}
 
     # --- helpers -------------------------------------------------------------
     def _sync_job(self, candidate: dict) -> None:
