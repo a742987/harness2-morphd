@@ -86,9 +86,7 @@ export function Layout({ children }: { children: ReactNode }) {
       </a>
       <aside className="sidebar" aria-label={l("主导航", "Main navigation")}>
         <div className="brand" aria-label="harness2-morphd">
-          <span className="brand-mark" aria-hidden="true">
-            m
-          </span>
+          <img className="brand-mark" src="/favicon.svg" alt="" />
           <span className="brand-text">
             <strong>harness2-morphd</strong>
             <span>{l("安静地变好", "quietly better")}</span>
@@ -153,9 +151,7 @@ export function Layout({ children }: { children: ReactNode }) {
       <div className="main">
         <header className="topbar">
           <div className="brand">
-            <span className="brand-mark" aria-hidden="true">
-              m
-            </span>
+            <img className="brand-mark" src="/favicon.svg" alt="" />
             <span className="brand-text">
               <strong>harness2-morphd</strong>
               <span>{stateLabel}</span>

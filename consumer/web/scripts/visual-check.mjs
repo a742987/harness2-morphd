@@ -6,7 +6,7 @@
 //   npm --prefix consumer/web run test:visual:matrix
 //
 // Existing single-service mode is still available for ad-hoc smoke checks:
-//   URL='http://127.0.0.1:PORT/#bootstrap=...' OUT='docs/evidence/ui' node scripts/visual-check.mjs
+//   URL='http://127.0.0.1:PORT/#bootstrap=...' OUT='../../build/visual/ui' node scripts/visual-check.mjs
 //
 // The matrix captures light/dark pages, 100/125/150% scale, mobile, XL/high-contrast,
 // onboarding, the candidate modal, keyboard-only flows, and an axe report. Any serious or
@@ -63,15 +63,14 @@ function isFlagValue(value) {
 
 const urlArg = process.env.URL || positional[0] || "";
 const mode = flag("--mode", positional[2] || "all");
-const out = resolve(
-  flag("--out", process.env.OUT || (serve ? join(repoRoot, "docs", "evidence", "ui") : ".")),
-);
-const evidenceRoot = dirname(out);
+const visualRoot = join(repoRoot, "build", "visual");
+const out = resolve(flag("--out", process.env.OUT || (serve ? join(visualRoot, "ui") : ".")));
+const evidenceRoot = serve ? visualRoot : dirname(out);
 const reportPath = resolve(
-  flag("--report", serve ? join(repoRoot, "docs", "evidence", "axe-report.json") : join(evidenceRoot, "axe-report.json")),
+  flag("--report", join(evidenceRoot, "axe-report.json")),
 );
 const summaryPath = resolve(
-  flag("--summary", serve ? join(repoRoot, "docs", "evidence", "visual-a11y-summary.md") : join(evidenceRoot, "visual-a11y-summary.md")),
+  flag("--summary", join(evidenceRoot, "visual-a11y-summary.md")),
 );
 const edge = resolveEdge(flag("--edge", ""));
 // Finding 24: screenshot regression baseline. When a committed baseline exists, the
@@ -79,7 +78,7 @@ const edge = resolveEdge(flag("--edge", ""));
 // run — see passed()). Override paths with --baseline / flag --update-baseline.
 const updateBaseline = argv.includes("--update-baseline");
 const baselinePath = resolve(
-  flag("--baseline", serve ? join(repoRoot, "docs", "evidence", "visual-baseline.json") : join(evidenceRoot, "visual-baseline.json")),
+  flag("--baseline", join(serve ? join(repoRoot, "consumer", "web", "test") : evidenceRoot, "visual-baseline.json")),
 );
 const PAGE_NAMES = [
   "home",
@@ -223,8 +222,7 @@ class Evidence {
       this.screenshots.every((item) => item.overflowX !== true)
       // Screenshot-hash drift is reported in the summary but does not fail the run:
       // fractional-DPI rasterization in Edge is not pixel-stable run to run, so a hard
-      // gate here would produce false regressions. See the n/a register in
-      // docs/verification.md ("Pixel baseline-diff screenshot regression").
+      // gate here would produce false regressions.
     );
   }
 
@@ -312,8 +310,7 @@ class Evidence {
       "The harness asserts: fatal errors, serious/critical axe findings, console/page errors, " +
         "keyboard flows, and horizontal overflow at each viewport. Screenshot-hash drift " +
         "against the committed baseline is reported as an advisory signal only (fractional-DPI " +
-        "rasterization is not pixel-stable run to run); real pixel regression remains an " +
-        "n/a item in docs/verification.md.",
+        "rasterization is not pixel-stable run to run).",
     );
     lines.push("");
     lines.push("## Axe results (all scans)");

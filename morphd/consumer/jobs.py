@@ -27,9 +27,7 @@ from .session_import import (
 from .settings import ProjectManager, SettingsManager, effective_settings
 from .store import ConsumerStore
 
-# C.4.4 job running rules: the contract's ``triaging`` observation state is folded into
-# ``running`` (triage is a zero-model step executed at the start of ``running``); this is
-# disclosed in docs/prd-mapping.md rather than emitting an extra persisted state.
+# Triage runs without a model call at the start of ``running`` and has no persisted state.
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "queued": {"running", "canceled", "paused", "noop", "failed"},
     "running": {

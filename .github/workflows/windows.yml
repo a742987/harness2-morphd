@@ -16,8 +16,7 @@ jobs:
   # smoke) runs on the primary pair Python 3.12 + Node 22, the same toolchain release.yml
   # gates on; Node 20 keeps the minimal-runtime smoke cells. The remaining matrix cells run
   # a reduced smoke (engine, consumer lint/tests, JS unit tests, Electron security tests)
-  # so CI stays tractable. This compromise is documented in docs/prd-mapping.md (C.5 row);
-  # the integrator may promote more cells to full runs later.
+  # so CI stays tractable.
   test:
     runs-on: windows-latest
     strategy:
@@ -71,8 +70,7 @@ jobs:
           npm --prefix consumer/electron run build
           npm --prefix consumer/electron test
       # C.5 blocking 视觉 stage: evidence capture + axe/keyboard/console gates via
-      # Playwright + installed Edge on the windows runner (no pixel baseline-diff yet —
-      # tracked in docs/verification.md n/a register).
+      # Playwright + installed Edge on the windows runner. Screenshot drift is advisory.
       - name: Visual / a11y / keyboard matrix
         if: env.MORPHD_FULL_SUITE == '1'
         run: npm run web:visual
@@ -80,7 +78,7 @@ jobs:
         if: failure() && env.MORPHD_FULL_SUITE == '1'
         shell: pwsh
         run: |
-          $summary = "docs/evidence/visual-a11y-summary.md"
+          $summary = "build/visual/visual-a11y-summary.md"
           if (Test-Path $summary) { Get-Content $summary -Raw }
       # C.5 blocking 打包 stage smoke: the full release pipeline (engine PyInstaller
       # binary via engine:build, platform package via package:win, npm tarballs, Electron

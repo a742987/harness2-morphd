@@ -126,7 +126,7 @@ jobs:
         if: failure()
         shell: pwsh
         run: |
-          $summary = "docs/evidence/visual-a11y-summary.md"
+          $summary = "build/visual/visual-a11y-summary.md"
           if (Test-Path $summary) { Get-Content $summary -Raw }
 
       - name: CLI package tests
@@ -195,7 +195,7 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --notes-file docs/release-notes.md
+            gh release create $tag --generate-notes
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $files = @(

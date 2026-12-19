@@ -51,47 +51,10 @@ Setup (once): `py -3.12 -m venv .venv-win`, then
 
 Build/release scripts are PowerShell in `scripts/`. Ruff: line-length 100, rules E4/E7/E9/F/I.
 
-## Architecture
+## Project direction
 
-Two layers share one store and security primitives (see `docs/architecture.md` and
-`docs/decisions/0001-consumer-engine-boundary.md`):
-
-1. **Engine** (`morphd/`): the strict/enterprise Harness² path — task contract
-   (`contract.py`), three-runtime replay (`runtimes/dsh.py`, `claudecode.py`, `codex.py`),
-   metrics/scoring, shadow evaluation with gates (`evaluation.py`), P2/P3 promotion
-   (`promote.py`), paired parity stats (`parity.py`), cost double-gates
-   (`budget.py` + `pricing.py`/`pricing.yaml`), security scanning (`security.py`),
-   redaction (`sanitize.py`). Only this path needs upstream Harness².
-2. **Consumer layer** (`morphd/consumer/`): the Windows product. Pipeline:
-   `lifecycle.py` (host-scoped service, no daemon) → `hosts.py` (discovery/adaptation/
-   uninstall via install records) + `session_import.py` → `jobs.py` (single-worker queue;
-   triage is zero-model, no signal → noop) → `analyzer.py`/`proposer.py` + `providers.py`
-   (BYOK) + `keychain.py` (Credential Manager, AES-GCM vault fallback) → security scan →
-   `candidates.py`/`snapshots.py` (snapshot → apply → trial → keep/revert) →
-   `attention.py` (quiet hours/caps affect *display only*, never analysis) →
-   `api.py` (loopback HTTP + static UI) → `tray.py`.
-
-Key invariants:
-
-- **The Web UI is a pure client.** All safety, budget, state-machine, and policy enforcement
-  lives in the Python engine/API, never in `consumer/web/`.
-- **No persistence beyond the host**: service, worker, watchers, and tray exist only while
-  the host runs; state checkpoints to disk and resumes on next host start. No daemon, cron,
-  scheduled task, or auto-start anywhere.
-- **Local API**: binds 127.0.0.1 only, random port, bootstrap token in URL fragment →
-  HttpOnly SameSite=Strict cookie + `X-Morphd-CSRF` on writes, Host/Origin checks, CSP, no
-  CORS.
-- **Codex never uses bypass flags** (`--dangerously-bypass-approvals-and-sandbox`); it uses
-  `--sandbox workspace-write --ask-for-approval never`. Candidates may only edit declared
-  surfaces — never permissions/sandbox/approval/hooks/settings/MCP/credentials.
-- **Budgets are hard limits checked before each call**; unknown pricing blocks (never
-  treated as $0).
-- State lives in `%USERPROFILE%\.morphd\` (override with `MORPHD_HOME`); atomic JSON writes,
-  unknown fields preserved, keys never written to disk files.
-
-`morphd/cli/main.py` is a thin argparse layer over pure modules — keep logic in the modules
-so it stays testable. Consumer commands: `setup`/`serve`/`host`/`doctor`/`uninstall`;
-advanced: `tasks`/`run`/`evaluate`/`promote`/`rollback`/`report`/`judge`/`parity`/`privacy`.
+See [the RSI design documents](docs/README.md) for the proposed plugin and SDK.
+Treat the interface examples as design proposals until implemented.
 
 ### Upstream Harness²
 
@@ -119,5 +82,5 @@ checks SHA256 integrity.
 - Fakes cover single/multi-turn, usage, artifacts, scoring, approvals, budgets, gates,
   promotion/rollback for all three runtimes; behavior toggles via `FAKE_*` env vars.
 - Real-runtime tests carry the `network` marker (see safety rules above).
-- `docs/verification.md` tracks what is genuinely verified vs `n/a`/beta — never fake
-  verification results or substitute empty traces for unverified real-host behavior.
+- Report unverified behavior explicitly. Never substitute empty traces for unverified
+  real-host behavior.

@@ -219,7 +219,7 @@ export function Onboarding() {
       <aside className="onboarding-aside">
         <div>
           <div className="brand">
-            <span className="brand-mark" aria-hidden="true">m</span>
+            <img className="brand-mark" src="/favicon.svg" alt="" />
             <span className="brand-text">
               <strong>harness2-morphd</strong>
               <span>{l("安静地变好", "quietly better")}</span>

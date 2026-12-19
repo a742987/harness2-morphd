@@ -171,14 +171,8 @@ img { max-width: 100%; }
   width: 34px;
   height: 34px;
   flex: none;
-  background: var(--accent);
-  color: var(--accent-ink);
   border: var(--bw) solid var(--line);
   border-radius: var(--radius-8);
-  display: grid;
-  place-items: center;
-  font-weight: 900;
-  font-size: 18px;
 }
 .brand-text {
   display: flex;
