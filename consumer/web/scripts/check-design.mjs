@@ -31,7 +31,7 @@ function files(dir) {
   for (const name of readdirSync(dir)) {
     const path = join(dir, name);
     if (statSync(path).isDirectory()) out.push(...files(path));
-    else if ([".css", ".tsx", ".ts"].includes(extname(path))) out.push(path);
+    else if ([".css", ".tsx", ".ts", ".svg"].includes(extname(path))) out.push(path);
   }
   return out;
 }

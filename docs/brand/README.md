@@ -9,6 +9,7 @@
 | 浅色背景横排 | logo-light.svg |
 | 深色背景横排 | logo-dark.svg |
 | 网页图标与独立图形 | morphd.svg |
+| 多尺寸 PNG | [png/](png/)（同一 D 版，16 至 4096 像素，共 26 种尺寸） |
 | 社交头像与演示 | morphd.png（1024 × 1024） |
 | 黑白印刷 | mono.svg（透明背景，深色纸张可改为白色） |
 | Windows 应用 | morphd.ico（16 至 256 像素，11 帧） |

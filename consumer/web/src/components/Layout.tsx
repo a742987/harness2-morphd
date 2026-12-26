@@ -5,6 +5,7 @@ import { useL, useLang } from "../i18n";
 import { useApp } from "../state";
 import type { Page } from "../types";
 import { Icon, type IconName } from "./Icon";
+import { BrandMark } from "./BrandMark";
 import { Button, IconButton } from "./UI";
 
 const NAV: { page: Page; icon: IconName; zh: string; en: string }[] = [
@@ -86,7 +87,7 @@ export function Layout({ children }: { children: ReactNode }) {
       </a>
       <aside className="sidebar" aria-label={l("主导航", "Main navigation")}>
         <div className="brand" aria-label="harness2-morphd">
-          <img className="brand-mark" src="/favicon.svg" alt="" />
+          <BrandMark />
           <span className="brand-text">
             <strong>harness2-morphd</strong>
             <span>{l("安静地变好", "quietly better")}</span>
@@ -151,7 +152,7 @@ export function Layout({ children }: { children: ReactNode }) {
       <div className="main">
         <header className="topbar">
           <div className="brand">
-            <img className="brand-mark" src="/favicon.svg" alt="" />
+            <BrandMark />
             <span className="brand-text">
               <strong>harness2-morphd</strong>
               <span>{stateLabel}</span>

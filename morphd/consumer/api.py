@@ -781,7 +781,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         data = target.read_bytes()
         headers = {
             "Cache-Control": "public, max-age=31536000, immutable"
-            if "/assets/" in str(target) or target.name != "index.html"
+            if target.is_relative_to((root / "assets").resolve())
             else "no-store"
         }
         self._send(200, data, content_type=content_type, headers=headers)

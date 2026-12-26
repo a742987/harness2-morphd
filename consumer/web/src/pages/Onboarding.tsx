@@ -5,6 +5,7 @@ import { formatMoney, useL, useLang } from "../i18n";
 import { useApp } from "../state";
 import type { HostCandidate, Provider } from "../types";
 import { Icon } from "../components/Icon";
+import { BrandMark } from "../components/BrandMark";
 import { ProviderForm } from "../components/ProviderForm";
 import { Button, CodeBlock, ErrorBanner, Field, InfoNote, Input, Modal, Toggle } from "../components/UI";
 
@@ -219,7 +220,7 @@ export function Onboarding() {
       <aside className="onboarding-aside">
         <div>
           <div className="brand">
-            <img className="brand-mark" src="/favicon.svg" alt="" />
+            <BrandMark />
             <span className="brand-text">
               <strong>harness2-morphd</strong>
               <span>{l("安静地变好", "quietly better")}</span>

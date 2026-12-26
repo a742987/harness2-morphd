@@ -10,6 +10,8 @@ export default defineConfig({
     },
   },
   build: {
+    // Keep the favicon at a content-hashed URL shared by HTML and React.
+    assetsInlineLimit: 0,
     outDir: fileURLToPath(new URL("../../morphd/consumer/webui", import.meta.url)),
     emptyOutDir: true,
     sourcemap: false,
